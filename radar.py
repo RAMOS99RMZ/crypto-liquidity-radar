@@ -23,6 +23,7 @@ import os
 import re
 import sqlite3
 import sys
+import tempfile
 import time
 import traceback
 import zlib
@@ -137,7 +138,7 @@ class Candidate:
 # ======================================================================
 ENV_KEYS = [
     "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "COINGECKO_API_KEY", "COINGECKO_PLAN",
-    "ETHERSCAN_API_KEY", "SOLANA_RPC_URL", "ANTHROPIC_API_KEY", "GH_TOKEN", "HELIUS_API_KEY",
+    "ETHERSCAN_API_KEY", "SOLANA_RPC_URL", "ANTHROPIC_API_KEY", "GH_TOKEN", "HELIUS_API_KEY", "UNLOCKS_URL",
 ]
 ROOT = Path(__file__).resolve().parent
 _MISSING = object()
@@ -603,6 +604,7 @@ EVM_CHAIN_IDS = {
     "avalanche": 43114,
 }
 
+SOL_STABLES = {"EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"}
 TOKEN_PROGRAM = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA"
 
 
@@ -807,7 +809,8 @@ class Exchanges:
                 for r in rows:
                     try:
                         chunk.append([int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]),
-                                      float(r[7]) if len(r) > 7 else 0.0])
+                                      float(r[7]) if len(r) > 7 else 0.0,
+                                      float(r[10]) if len(r) > 10 else None])
                     except (TypeError, ValueError, IndexError):
                         continue
                 if not chunk:
@@ -913,6 +916,7 @@ class Blockscout:
                 addr = tok.get("address_hash") or tok.get("address")
                 dec = total.get("decimals") if total.get("decimals") is not None else tok.get("decimals")
                 out.append({
+                    "hash": str(it.get("transaction_hash") or it.get("tx_hash") or ""),
                     "timeStamp": str(self._ts(it.get("timestamp"))),
                     "from": str((it.get("from") or {}).get("hash", "")),
                     "to": str((it.get("to") or {}).get("hash", "")),
@@ -986,6 +990,40 @@ class RpcTransfers:
                 self._dec[k] = 18
         return self._dec[k]
 
+    def token_window(self, chain: str, token: str, t0: float, t1: float, now: float, max_chunks: int = 12):
+        """تحويلات توكن بين t0 وt1 عبر سجلات eth_getLogs (لاكتشاف أوائل المشترين على أي شبكة EVM بلا مفتاح)."""
+        if chain not in RPC_URLS:
+            return None
+        try:
+            latest = int(self._call(chain, "eth_blockNumber", []), 16)
+        except (TypeError, ValueError):
+            return None
+        bt = BLOCK_TIME[chain]
+        b0, b1 = latest - int((now - t0) / bt), latest - int((now - t1) / bt)
+        if b1 < b0:
+            return None
+        frm, out = max(b0, b1 - 899 * max_chunks), []
+        while frm <= b1:
+            to = min(b1, frm + 899)
+            logs = self._call(chain, "eth_getLogs", [{"fromBlock": hex(frm), "toBlock": hex(to), "address": token, "topics": [TRANSFER_TOPIC]}])
+            if logs is None:
+                return out or None
+            for lg in logs:
+                try:
+                    tp = lg["topics"]
+                    if len(tp) != 3:
+                        continue
+                    out.append({"hash": str(lg.get("transactionHash", "")), "from": "0x" + tp[1][-40:], "to": "0x" + tp[2][-40:],
+                                "value": str(int(lg["data"], 16)), "tokenDecimal": str(self._decimals(chain, token.lower())),
+                                "timeStamp": str(int(now - (latest - int(lg["blockNumber"], 16)) * bt)), "tokenSymbol": "",
+                                "contractAddress": token.lower()})
+                except (KeyError, TypeError, ValueError):
+                    continue
+            frm = to + 1
+            if len(out) > 6000:
+                break
+        return out
+
     def wallet(self, chain: str, addr: str, since_ts: float, now: float):
         """تحويلات المحفظة (دخول وخروج) منذ since_ts بصيغة Etherscan. None عند الفشل."""
         if chain not in RPC_URLS:
@@ -1017,7 +1055,8 @@ class RpcTransfers:
                             continue
                         tok = str(lg["address"]).lower()
                         blk = int(lg["blockNumber"], 16)
-                        out.append({"timeStamp": str(int(now - (latest - blk) * bt)), "from": "0x" + tp[1][-40:],
+                        out.append({"hash": str(lg.get("transactionHash", "")), "timeStamp": str(int(now - (latest - blk) * bt)),
+                                    "from": "0x" + tp[1][-40:],
                                     "to": "0x" + tp[2][-40:], "value": str(int(lg["data"], 16)),
                                     "tokenDecimal": str(self._decimals(chain, tok)), "tokenSymbol": "", "contractAddress": tok})
                     except (KeyError, TypeError, ValueError):
@@ -1440,8 +1479,42 @@ def estimate_flow(whale_usd: float, volume_ref: float, share: float) -> float:
     return max(float(whale_usd or 0.0), share * float(volume_ref or 0.0))
 
 
+def vwap_stats(rows: list) -> Optional[dict]:
+    """VWAP يومي (آخر 24 ساعة) وأسبوعي (كل النافذة) مع الانحراف المعياري الموزون بالحجم. rows: [ts,o,h,l,c,qv,tbq]."""
+    clean = [r for r in rows if r[5] and r[5] > 0 and r[2] and r[3] and r[4]]
+    if len(clean) < 30:
+        return None
+
+    def calc(sub: list) -> tuple:
+        w = sum(r[5] for r in sub)
+        tp = [(r[2] + r[3] + r[4]) / 3.0 for r in sub]
+        vw = sum(t * r[5] for t, r in zip(tp, sub)) / w
+        return vw, math.sqrt(sum(r[5] * (t - vw) ** 2 for t, r in zip(tp, sub)) / w)
+
+    v24, s24 = calc(clean[-24:])
+    v7, s7 = calc(clean)
+    return {"vw24": v24, "sd24": s24, "vw7": v7, "sd7": s7}
+
+
+def cvd_stats(rows: list) -> Optional[dict]:
+    """CVD وضغط المشتري الفاعل (Taker Buy) من شموع Binance Vision: (2×شراء فاعل − الحجم) / الحجم."""
+    last = rows[-24:]
+    use = [r for r in last if len(r) > 6 and r[6] is not None and r[5] and r[5] > 0]
+    if len(use) < 12 or len(use) < 0.8 * len(last):
+        return None
+
+    def f(sub: list) -> tuple:
+        qv = sum(r[5] for r in sub)
+        return ((sum(2.0 * r[6] - r[5] for r in sub) / qv, sum(r[6] for r in sub) / qv) if qv > 0 else (0.0, 0.5))
+
+    c6, t6 = f(use[-6:])
+    c24, t24 = f(use)
+    return {"cvd6": c6, "tbr6": t6, "cvd24": c24, "tbr24": t24}
+
+
 def build_plan(price: float, spark: list, dv: float, gap_pct: Optional[float], flow_usd: float, book: Optional[dict],
-               liq_usd: float, wall_usd: float, tcfg: dict, rcfg: dict, mfe: Optional[dict] = None) -> dict:
+               liq_usd: float, wall_usd: float, tcfg: dict, rcfg: dict, mfe: Optional[dict] = None,
+               vw: Optional[dict] = None) -> dict:
     """أهداف متدرجة مبنية على: مقاومات 7 أيام، جدران البيع، سدّ فجوة القطاع، امتصاص السيولة،
     وإحصاءات تاريخية. الوقف تحت أقرب دعم أو جدار شراء ضمن حدود المخاطرة."""
     min_t1, cap = float(tcfg["min_t1_pct"]), float(tcfg["max_target_pct"])
@@ -1474,6 +1547,9 @@ def build_plan(price: float, spark: list, dv: float, gap_pct: Optional[float], f
             cands.append((dex_push_price(price, liq_usd, flow_usd), f"أثر تدفق ≈{fmt_usd(flow_usd)} على مجمع السيولة"))
     if mfe and mfe.get("p75"):
         cands.append((price * (1 + mfe["p75"] / 100.0), "ثلاثة أرباع الحالات المشابهة بلغته تاريخياً"))
+    if vw:
+        cands.append((vw["vw24"] + 2.0 * vw["sd24"], "VWAP يومي +2σ"))
+        cands.append((vw["vw7"] + 2.0 * vw["sd7"], "VWAP أسبوعي +2σ"))
     cands.append((price * (1 + 1.5 * dv / 100.0), "تذبذب العملة اليومي"))
 
     # أول جدار بيع لا يستطيع التدفق ابتلاعه = سقف واقعي
@@ -1516,6 +1592,8 @@ def build_plan(price: float, spark: list, dv: float, gap_pct: Optional[float], f
     smin, smax = float(rcfg["stop_min"]), float(rcfg["stop_max"])
     stop_p, stop_basis = None, ""
     struct = [(s["p"] * 0.997, "تحت دعم 7 أيام") for s in sup[:3]]
+    if vw:
+        struct += [(vw["vw24"] - 1.0 * vw["sd24"], "تحت VWAP يومي −1σ"), (vw["vw7"] * 0.997, "تحت VWAP أسبوعي")]
     struct += [(w["price"] * 0.997, f"تحت جدار شراء {fmt_usd(w['usd'])}") for w in walls_dn[:2]]
     for sp, basis in sorted(struct, key=lambda x: -x[0]):
         pct = (1.0 - sp / price) * 100.0
@@ -1874,6 +1952,15 @@ def format_signal_compact(cand, score: float, plan: dict, tz: str, extra: Option
     if extra.get("manip") and extra["manip"]["risk"] >= 20:
         mk.append(f"⚠️ {extra['manip']['risk']}")
     L += ["", "📊 " + " · ".join(mk)]
+    vw = extra.get("vwap")
+    if vw:
+        zz = extra.get("vw_z")
+        L.append(f"〰️ VWAP 24h ${fmt_price(vw['vw24'])} · 7d ${fmt_price(vw['vw7'])}" + (f" · السعر {zz:+.1f}σ" if zz is not None else ""))
+    cv = extra.get("cvd")
+    if cv:
+        L.append(f"📊 CVD 6h {cv['cvd6'] * 100:+.0f}% · مشترٍ فاعل {cv['tbr6'] * 100:.0f}%")
+    if plan.get("entry_note"):
+        L.append("⏳ " + plan["entry_note"])
     if extra.get("risk"):
         L.append(f"💼 <b>Risk · المخاطرة</b> {extra['risk']}% من المحفظة")
     walls = []
@@ -2241,8 +2328,24 @@ SKIP_SYMBOLS = {
 }
 
 
+LABELS_PATH = ROOT / "labels.json"
+
+
+def load_labels(path=LABELS_PATH) -> dict:
+    """قوائم عناوين موسومة (منصات، صناع سوق، راوترات DEX) من labels.json. غيابها لا يوقف الأداة."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        d = {}
+    return {k: {str(a).lower(): str(n) for a, n in (d.get(k) or {}).items()} for k in ("cex", "mm", "router")}
+
+
+LABELS = load_labels()
+
+
 class WhaleBot:
-    def __init__(self, cfg, xfer, sol, dex, state_data: dict, extra_wallets=None, wallet_mult: Optional[dict] = None):
+    def __init__(self, cfg, xfer, sol, dex, state_data: dict, extra_wallets=None, wallet_mult: Optional[dict] = None,
+                 labels: Optional[dict] = None):
         self.cfg = cfg
         self.w = cfg.get("whales")
         self.xfer = xfer
@@ -2253,7 +2356,10 @@ class WhaleBot:
         self.checked = 0
         self.failed: list = []
         wl = cfg.whales or {}
-        self.exchanges = {str(a).lower() for a in (wl.get("exchanges") or {}).values()}
+        lab = labels if labels is not None else LABELS
+        self.exchanges = {str(a).lower() for a in (wl.get("exchanges") or {}).values()} | set(lab["cex"])
+        self.routers = set(lab["router"])
+        self.mm = set(lab["mm"])
         raw = [x for x in (wl.get("wallets") or []) if isinstance(x, dict) and x.get("address")] + list(extra_wallets or [])
         self.wallets = []
         mult = wallet_mult or {}
@@ -2291,7 +2397,10 @@ class WhaleBot:
         return events
 
     def _scan_evm(self, wal: dict, chain: str, now: float) -> list:
+        """يميّز الشراء الفعلي (مبادلة عبر مجمع/راوتر/دفع مستقرة في المعاملة نفسها) عن التحويل الداخلي،
+        ويستبعد تجميع صناع السوق (تبقى إيداعاتهم في المنصات كإنذار تصريف)."""
         addr = str(wal["address"]).lower()
+        role = str(wal.get("role") or ("mm" if addr in self.mm else "whale")).lower()
         rec = self.state["wallets"]["evm"].setdefault(
             f"{chain}:{addr}", {"last_ts": now - self.w["first_run_lookback_min"] * 60})
         txs = self.xfer.wallet(chain, addr, rec["last_ts"], now)
@@ -2301,6 +2410,7 @@ class WhaleBot:
         self.checked += 1
         last = rec["last_ts"]
         newest = last
+        quote_out: set = set()
         agg: dict = {}
         for t in txs:
             try:
@@ -2311,48 +2421,55 @@ class WhaleBot:
                 continue
             newest = max(newest, ts)
             sym = str(t.get("tokenSymbol", "")).upper()
+            frm, to = str(t.get("from", "")).lower(), str(t.get("to", "")).lower()
+            h = str(t.get("hash", "")).lower()
             if sym in SKIP_SYMBOLS:
+                if frm == addr and h:
+                    quote_out.add(h)  # دفع بعملة مقابلة في هذه المعاملة = مؤشر مبادلة
                 continue
             try:
                 amt = int(t["value"]) / (10 ** int(t.get("tokenDecimal") or 0))
             except (KeyError, TypeError, ValueError):
                 continue
-            c = str(t.get("contractAddress", "")).lower()
-            a = agg.setdefault(c, {"net": 0.0, "ex_in": 0.0, "ex_out": 0.0})
-            frm, to = str(t.get("from", "")).lower(), str(t.get("to", "")).lower()
+            a = agg.setdefault(str(t.get("contractAddress", "")).lower(), {"ins": [], "outs": []})
             if to == addr:
-                a["net"] += amt
-                if frm in self.exchanges:
-                    a["ex_out"] += amt  # منصة ← محفظة = سحب من المنصة (تجميع)
+                a["ins"].append((amt, frm, h))
             elif frm == addr:
-                a["net"] -= amt
-                if to in self.exchanges:
-                    a["ex_in"] += amt  # محفظة ← منصة = إيداع (تصريف محتمل)
+                a["outs"].append((amt, to, h))
         rec["last_ts"] = newest
         if not agg:
             return []
         info = best_by_address(self.dex.tokens(chain, list(agg)[:30]))
-        events = []
+        events, thr, w0 = [], self.w["min_usd"], float(wal.get("weight", 1.0))
         for c, a in agg.items():
             i = info.get(c)
             if not i or i["liq"] < self.w["min_liquidity"] or i["symbol"] in SKIP_SYMBOLS:
                 continue
-            p, thr = i["price"], self.w["min_usd"]
-            kind, usd = None, 0.0
-            if a["ex_in"] * p >= thr:
-                kind, usd = "exchange_inflow", a["ex_in"] * p
-            elif a["ex_out"] * p >= thr:
-                kind, usd = "exchange_outflow", a["ex_out"] * p
-            elif a["net"] * p >= thr:
-                kind, usd = "accumulation", a["net"] * p
+            p, pair = i["price"], i.get("pair") or ""
+
+            def swapish(frm: str, h: str) -> bool:
+                return h in quote_out or frm in self.routers or (bool(pair) and frm == pair)
+
+            ex_out = sum(x for x, f, _ in a["ins"] if f in self.exchanges)
+            buy = sum(x for x, f, h in a["ins"] if f not in self.exchanges and swapish(f, h))
+            ex_in = sum(x for x, t_, _ in a["outs"] if t_ in self.exchanges)
+            sold = sum(x for x, t_, _ in a["outs"] if t_ not in self.exchanges and (t_ == pair or t_ in self.routers))
+            kind, usd, via = None, 0.0, ""
+            if ex_in * p >= thr:
+                kind, usd, via = "exchange_inflow", ex_in * p, "cex"
+            elif role != "mm" and ex_out * p >= thr:
+                kind, usd, via = "exchange_outflow", ex_out * p, "cex"
+            elif role != "mm" and (buy - sold) * p >= thr:
+                kind, usd, via = "accumulation", (buy - sold) * p, "swap"
             if kind:
-                events.append({"chain": chain, "addr": c, "symbol": i["symbol"], "name": i["name"],
-                               "kind": kind, "usd": usd, "wallet": wal.get("label", addr[:8]), "info": i,
-                               "weight": float(wal.get("weight", 1.0))})
+                events.append({"chain": chain, "addr": c, "symbol": i["symbol"], "name": i["name"], "kind": kind, "usd": usd,
+                               "wallet": wal.get("label", addr[:8]), "info": i, "weight": w0, "via": via, "role": role})
         return events
 
     def _scan_sol(self, wal: dict) -> list:
+        """سولانا: زيادة الرصيد تُعدّ شراءً مؤكداً فقط إذا نقص رصيد المستقرات (USDC/USDT) بما يقابلها؛ وإلا يُخفَّض وزنها."""
         owner = str(wal["address"])
+        role = str(wal.get("role") or "whale").lower()
         rec = self.state["wallets"]["sol"].setdefault(owner, {"bal": None})
         bal = self.sol.token_balances(owner)
         if bal is None:
@@ -2361,9 +2478,9 @@ class WhaleBot:
         self.checked += 1
         prev = rec["bal"]
         rec["bal"] = bal
-        if prev is None:  # أول تشغيلة: لقطة أساس فقط
+        if prev is None or role == "mm":  # أول تشغيلة: لقطة أساس فقط
             return []
-        inc = {m: v - prev.get(m, 0.0) for m, v in bal.items() if v - prev.get(m, 0.0) > 0}
+        inc = {m: v - prev.get(m, 0.0) for m, v in bal.items() if v - prev.get(m, 0.0) > 0 and m not in SOL_STABLES}
         if not inc:
             return []
         info = best_by_address(self.dex.tokens("solana", list(inc)[:30]))
@@ -2375,8 +2492,15 @@ class WhaleBot:
             usd = delta * i["price"]
             if usd >= self.w["min_usd"]:
                 events.append({"chain": "solana", "addr": mint.lower(), "symbol": i["symbol"], "name": i["name"],
-                               "kind": "accumulation", "usd": usd, "wallet": wal.get("label", owner[:6]),
-                               "info": i, "weight": float(wal.get("weight", 1.0))})
+                               "kind": "accumulation", "usd": usd, "wallet": wal.get("label", owner[:6]), "info": i,
+                               "weight": float(wal.get("weight", 1.0)), "via": "swap", "role": role})
+        if events:
+            spent = sum(prev.get(m, 0.0) - bal.get(m, 0.0) for m in SOL_STABLES)  # دولار صُرف
+            total = sum(e["usd"] for e in events)
+            if spent < 0.4 * total:  # لا دليل على الدفع بمستقرات: ربما تحويل أو دفع بـ SOL
+                for e in events:
+                    e["weight"] *= 0.3
+                    e["via"] = "unconfirmed"
         return events
 
     # ------------------------------------------------------ تدفق المنصات لعقد عملة
@@ -2601,7 +2725,7 @@ class Macro:
         pts = []
         for r in d[-40:]:
             try:
-                v = to_float((r.get("totalCirculatingUSD") or {}).get("peggedUSD"))
+                v = to_float((r.get("totalCirculatingUSD") or r.get("totalCirculating") or {}).get("peggedUSD"))
                 if v:
                     pts.append((int(float(r["date"])), v))
             except (AttributeError, KeyError, TypeError, ValueError):
@@ -2618,15 +2742,32 @@ class Macro:
         if revenue:
             params["dataType"] = "dailyRevenue"
         d = self.http.get_json(self.LLAMA + path, params=params)
-        if not isinstance(d, dict) or to_float(d.get("total24h")) is None:
+        if not isinstance(d, dict):
             return None
         prots = []
         for p in d.get("protocols") or []:
             if isinstance(p, dict) and to_float(p.get("total24h")):
                 prots.append({"cat": str(p.get("category") or ""), "t24": to_float(p.get("total24h")) or 0.0,
-                              "c7": to_float(p.get("change_7d"))})
-        return {"t24": to_float(d.get("total24h")) or 0.0, "c1": to_float(d.get("change_1d")),
-                "c7": to_float(d.get("change_7d")), "prots": prots[:300]}
+                              "c7": to_float(p.get("change_7d")), "c1": to_float(p.get("change_1d"))})
+        t24 = to_float(d.get("total24h"))
+        if t24 is None and prots:  # بعض الاستجابات بلا مجاميع علوية: نحسبها من البروتوكولات
+            t24 = sum(p["t24"] for p in prots)
+        if t24 is None:
+            return None
+
+        def agg(top_key: str, row_key: str) -> Optional[float]:
+            top = to_float(d.get(top_key))
+            if top is not None:
+                return top
+            rows = [p for p in prots if p[row_key] is not None]
+            tw = sum(p["t24"] for p in rows)
+            return (sum(p["t24"] * max(-80.0, min(300.0, p[row_key])) for p in rows) / tw) if tw > 0 else None
+
+        return {"t24": t24, "c1": agg("change_1d", "c1"), "c7": agg("change_7d", "c7"), "prots": prots[:300]}
+
+    def open_interest(self):
+        """الفائدة المفتوحة لمنصات العقود الآجلة اللامركزية من DefiLlama (مجاني، لا يُحجب)."""
+        return self._overview("open-interest", None)
 
     def dex(self, chain=None):
         return self._overview("dexs", chain)
@@ -2637,19 +2778,74 @@ class Macro:
     def revenue(self, chain=None):
         return self._overview("fees", chain, revenue=True)
 
-    def derivs(self) -> dict:
-        """{الرمز: {funding (سنوي %), oi_usd, mark}} من Hyperliquid (بلا مفتاح)."""
-        d = self.http.post_json(self.HL, {"type": "metaAndAssetCtxs"})
+    def _derivs_hl(self) -> dict:
+        d = self.http.post_json(self.HL, {"type": "metaAndAssetCtxs"}, quiet=True)
         out: dict = {}
         try:
             uni, ctxs = d[0]["universe"], d[1]
             for u, c in zip(uni, ctxs):
                 mark, oi, fr = to_float(c.get("markPx")), to_float(c.get("openInterest")), to_float(c.get("funding"))
                 if mark and oi is not None and fr is not None:
-                    out[str(u["name"]).upper()] = {"funding": fr * 24 * 365 * 100.0, "oi_usd": oi * mark, "mark": mark}
+                    name = str(u["name"]).upper()
+                    name = name[1:] if name.startswith("K") and len(name) > 3 else name  # kPEPE ← 1000×PEPE
+                    out[name] = {"funding": fr * 24 * 365 * 100.0, "oi_usd": oi * mark, "mark": mark, "src": "hl"}
         except (TypeError, KeyError, IndexError, AttributeError):
             return {}
         return out
+
+    def _okx_oi(self) -> dict:
+        d = self.http.get_json("https://www.okx.com/api/v5/public/open-interest", params={"instType": "SWAP"}, quiet=True, retries=2)
+        out: dict = {}
+        for r in (d or {}).get("data", []) if isinstance(d, dict) else []:
+            try:
+                inst = str(r["instId"])
+                v = to_float(r.get("oiUsd"))
+                if inst.endswith("-USDT-SWAP") and v:
+                    out[inst.split("-")[0].upper()] = {"oi_usd": v}
+            except (KeyError, TypeError):
+                continue
+        return out
+
+    def _gate_futures(self) -> dict:
+        tk = self.http.get_json("https://api.gateio.ws/api/v4/futures/usdt/tickers", quiet=True, retries=2)
+        ct = self.http.get_json("https://api.gateio.ws/api/v4/futures/usdt/contracts", quiet=True, retries=2)
+        if not isinstance(tk, list) or not isinstance(ct, list):
+            return {}
+        mult = {str(c.get("name")): to_float(c.get("quanto_multiplier")) for c in ct if isinstance(c, dict)}
+        out: dict = {}
+        for t in tk:
+            try:
+                name = str(t["contract"])
+                if not name.endswith("_USDT"):
+                    continue
+                mark, size, fr, m = to_float(t.get("mark_price")), to_float(t.get("total_size")), to_float(t.get("funding_rate")), mult.get(name)
+                out[name[:-5].upper()] = {"funding": fr * 3 * 365 * 100.0 if fr is not None else None,
+                                          "oi_usd": size * m * mark if size and m and mark else None, "mark": mark, "src": "gate"}
+            except (KeyError, TypeError):
+                continue
+        return out
+
+    def derivs(self) -> dict:
+        """{الرمز: {funding (سنوي %)، oi_usd، mark، src}}: Hyperliquid أولاً ثم OKX (فائدة مفتوحة) وGate (تمويل). كلها بلا مفتاح."""
+        out = self._derivs_hl()
+        for sym, v in self._okx_oi().items():
+            if sym not in out:
+                out[sym] = {"funding": None, "oi_usd": v["oi_usd"], "mark": None, "src": "okx"}
+        for sym, v in self._gate_futures().items():
+            if sym not in out:
+                out[sym] = v
+            elif out[sym].get("funding") is None and v.get("funding") is not None:
+                out[sym]["funding"] = v["funding"]
+        return out
+
+    def longshort(self, base: str) -> Optional[float]:
+        """نسبة حسابات Long/Short على OKX (>1 = لونغ أكثر). None عند الفشل."""
+        d = self.http.get_json("https://www.okx.com/api/v5/rubik/stat/contracts/long-short-account-ratio",
+                               params={"ccy": base, "period": "1H"}, quiet=True, retries=1)
+        try:
+            return float(d["data"][0][1])
+        except (TypeError, KeyError, IndexError, ValueError):
+            return None
 
     def commits(self, repo: str) -> Optional[dict]:
         d = self.http.get_json(f"https://api.github.com/repos/{repo}/stats/commit_activity", headers=self.gh or None,
@@ -2698,12 +2894,12 @@ def global_liquidity(inp: dict, hist: list, now: float) -> dict:
     if dx and dx.get("c7") is not None:
         parts.append((0.15, (dx["c7"] + 10) / 40.0, f"حجم DEX {dx['c7']:+.0f}% (7أ)"))
     de = inp.get("derivs") or {}
-    fl = [de[k]["funding"] for k in ("BTC", "ETH") if k in de]
+    fl = [de[k]["funding"] for k in ("BTC", "ETH") if k in de and de[k].get("funding") is not None]
     if fl:
         f = sum(fl) / len(fl)
         v = f / 10.0 if f <= 30 else 1.0 - (f - 30.0) / 60.0
         parts.append((0.10, v if f > -20 else 0.0, f"التمويل السنوي BTC/ETH {f:+.0f}%" + (" (محموم)" if f > 60 else "")))
-    oi = sum(x["oi_usd"] for x in de.values()) if de else 0.0
+    oi = (sum(x["oi_usd"] for x in de.values() if x.get("oi_usd")) if de else 0.0) or (inp.get("oi_total") or 0.0)
     if oi and old and old.get("oi"):
         c = (oi / old["oi"] - 1) * 100.0
         parts.append((0.10, (c + 10) / 30.0, f"الفائدة المفتوحة {c:+.0f}% (7أ)" + (" — رافعة مرتفعة" if c > 25 else "")))
@@ -3593,10 +3789,111 @@ def estimate_cg_usage(cfg, live_ok: bool) -> dict:
             "limit": 10000, "ok": month <= budget, "note": "الميزانية تضبط التوزيع تلقائياً؛ الفائض يعمل من الكاش"}
 
 
+class HLWhales:
+    """حيتان Hyperliquid (مجاني بلا مفتاح): أعلى المتداولين ربحاً (لوحة المتصدرين) ومراكزهم المفتوحة.
+    ≥3 منهم Long على عملة = «اشترِ مع الحيتان»، وإغلاقهم/تخفيضهم = «اخرج معهم»."""
+
+    LB = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
+    INFO = "https://api.hyperliquid.xyz/info"
+
+    def __init__(self, http, cfg, state_data: dict):
+        self.http = http
+        self.c = cfg.get("hl")
+        self.st = state_data.setdefault("hl", {"lb": [], "lb_ts": 0, "pos": {}, "pos_ts": {}, "cursor": 0, "events": []})
+        self.errors = 0
+
+    def positions(self, addr: str) -> Optional[dict]:
+        d = self.http.post_json(self.INFO, {"type": "clearinghouseState", "user": addr}, quiet=True, retries=1)
+        if not isinstance(d, dict) or "assetPositions" not in d:
+            return None
+        out: dict = {}
+        for ap in d.get("assetPositions") or []:
+            try:
+                p = ap["position"]
+                szi, val = to_float(p.get("szi")), to_float(p.get("positionValue"))
+                if szi and val:
+                    out[str(p["coin"]).upper()] = val if szi > 0 else -val
+            except (KeyError, TypeError):
+                continue
+        return out
+
+    def leaderboard(self, now: float) -> None:
+        st = self.st
+        if now - st["lb_ts"] <= 86400 and st["lb"]:
+            return
+        d = self.http.get_json(self.LB, quiet=True, retries=1)
+        rows = d.get("leaderboardRows") if isinstance(d, dict) else (d if isinstance(d, list) else None)
+        lst = []
+        for r in rows or []:
+            try:
+                addr = str(r["ethAddress"]).lower()
+                perf = {k: v for k, v in (r.get("windowPerformances") or [])}
+                pnl = to_float((perf.get("month") or {}).get("pnl")) or 0.0
+                acct = to_float(r.get("accountValue")) or 0.0
+            except (KeyError, TypeError, ValueError):
+                continue
+            if EVM_ADDR.match(addr) and acct >= float(self.c["min_account"]) and pnl >= float(self.c["min_pnl"]):
+                lst.append((pnl, addr))
+        lst.sort(reverse=True)
+        if lst:
+            st["lb"], st["lb_ts"] = [a for _, a in lst[: int(self.c["top_n"])]], now
+
+    def refresh(self, now: float, time_left: float = 300.0) -> None:
+        st = self.st
+        self.leaderboard(now)
+        lb = st["lb"]
+        if not lb:
+            return
+        k, cur = int(self.c["poll_per_run"]), st["cursor"] % len(lb)
+        batch = [lb[(cur + i) % len(lb)] for i in range(min(k, len(lb)))]
+        st["cursor"] = (cur + k) % len(lb)
+        minpos, t0 = float(self.c["min_position"]), time.time()
+        for addr in batch:
+            if time.time() - t0 > min(60.0, time_left):
+                break
+            pos = self.positions(addr)
+            if pos is None:
+                self.errors += 1
+                continue
+            prev = st["pos"].get(addr, {})
+            for coin, usd in pos.items():
+                p0 = prev.get(coin, 0.0)
+                if abs(usd) >= minpos and (p0 == 0 or abs(usd) >= abs(p0) * 1.3) and (p0 == 0 or (usd > 0) == (p0 > 0)):
+                    st["events"].append([now, coin, 1 if usd > 0 else -1, usd, "open", addr])
+            for coin, p0 in prev.items():
+                if abs(p0) >= minpos and (coin not in pos or abs(pos[coin]) <= abs(p0) * 0.5):
+                    st["events"].append([now, coin, 1 if p0 > 0 else -1, p0, "close", addr])
+            st["pos"][addr] = pos
+            st["pos_ts"][addr] = now
+        st["events"] = [e for e in st["events"] if now - e[0] <= 86400][-400:]
+        for a in [a for a in st["pos"] if a not in lb]:
+            st["pos"].pop(a, None)
+            st["pos_ts"].pop(a, None)
+
+    def signal(self, symbol: str, now: float) -> Optional[dict]:
+        st, names = self.st, {symbol.upper(), "K" + symbol.upper()}
+        longs = shorts = 0
+        net = 0.0
+        for addr, pos in st["pos"].items():
+            if now - st["pos_ts"].get(addr, 0) > 3 * 3600:
+                continue
+            v = next((pos[n] for n in names if n in pos), None)
+            if v:
+                longs += 1 if v > 0 else 0
+                shorts += 1 if v < 0 else 0
+                net += v
+        ev = [e for e in st["events"] if e[1].upper() in names]
+        opens = {e[5] for e in ev if e[4] == "open" and e[2] == 1 and now - e[0] < 6 * 3600}
+        closes = {e[5] for e in ev if e[4] == "close" and e[2] == 1 and now - e[0] < 6 * 3600}
+        if not (longs or shorts or opens or closes):
+            return None
+        return {"longs": longs, "shorts": shorts, "net": net, "opens": len(opens), "closes": len(closes)}
+
+
 class Services:
     """حاوية المزوّدين (تسهّل الاختبار بمزوّدين وهميين)."""
 
-    NAMES = ("cg", "llama", "dex", "ex", "xfer", "sol", "news", "judge", "notifier", "know", "eth", "macro", "db")
+    NAMES = ("cg", "llama", "dex", "ex", "xfer", "sol", "news", "judge", "notifier", "know", "eth", "macro", "db", "http")
 
     def __init__(self, **kw):
         for k in self.NAMES:
@@ -3604,24 +3901,26 @@ class Services:
 
 
 class Discovery:
-    """اكتشاف محافظ ذكية تلقائياً: أوائل المشترين الكبار لعملات نجحت إشاراتنا عليها؛ من يتكرر يُضاف للمراقبة."""
+    """اكتشاف محافظ ذكية تلقائياً: أوائل المشترين الكبار لعملات نجحت إشاراتنا عليها (أي شبكة EVM)؛ من يتكرر يُضاف للمراقبة."""
 
-    def __init__(self, cfg, state_data: dict, eth):
+    def __init__(self, cfg, state_data: dict, eth, rpc=None):
         self.c = cfg.get("discovery")
         self.d = state_data.setdefault("discovery", {})
-        self.eth = eth
-        self.exchanges = {str(a).lower() for a in (cfg.whales.get("exchanges") or {}).values()}
-        self.known = {str(w.get("address", "")).lower() for w in (cfg.whales.get("wallets") or [])}
+        self.eth, self.rpc = eth, rpc
+        self.exchanges = {str(a).lower() for a in (cfg.whales.get("exchanges") or {}).values()} | set(LABELS["cex"]) | set(LABELS["router"])
+        self.known = {str(w.get("address", "")).lower() for w in (cfg.whales.get("wallets") or [])} | set(LABELS["mm"])
 
     def on_win(self, pos: dict) -> int:
         ct = pos.get("contract")
-        if not (self.c.get("enabled") and self.eth and ct and ct.get("chain") == "ethereum"):
+        if not (self.c.get("enabled") and ct and ct.get("addr") and ct.get("chain")):
             return 0
-        t0 = int(pos["ts"])
-        b0, b1 = self.eth.block_by_time(1, t0 - 3 * 3600), self.eth.block_by_time(1, t0)
-        if not b0 or not b1:
-            return 0
-        txs = self.eth.token_transfers(1, contract=ct["addr"], offset=300, startblock=b0, endblock=b1, sort="asc")
+        chain, t0, txs = ct["chain"], int(pos["ts"]), None
+        if self.eth and chain == "ethereum":
+            b0, b1 = self.eth.block_by_time(1, t0 - 3 * 3600), self.eth.block_by_time(1, t0)
+            if b0 and b1:
+                txs = self.eth.token_transfers(1, contract=ct["addr"], offset=300, startblock=b0, endblock=b1, sort="asc")
+        if txs is None and self.rpc:
+            txs = self.rpc.token_window(chain, ct["addr"], t0 - 3 * 3600, t0, time.time())
         if not txs:
             return 0
         net: dict = {}
@@ -3638,7 +3937,7 @@ class Discovery:
         for addr, amt in net.items():
             if addr in skip or not addr.startswith("0x") or amt <= 0 or amt * pos["entry"] < self.c["min_usd"]:
                 continue
-            rec = self.d.setdefault(addr, {"hits": 0, "tokens": []})
+            rec = self.d.setdefault(addr, {"hits": 0, "tokens": [], "chain": chain})
             if pos["symbol"] not in rec["tokens"]:
                 rec["tokens"].append(pos["symbol"])
                 rec["hits"] += 1
@@ -3651,8 +3950,62 @@ class Discovery:
     def wallets(self) -> list:
         good = [(a, r) for a, r in self.d.items() if r["hits"] >= int(self.c["min_hits"])]
         good.sort(key=lambda x: -x[1]["hits"])
-        return [{"label": f"مكتشف ({'/'.join(r['tokens'][:2])})", "chain": "ethereum", "address": a,
+        return [{"label": f"مكتشف ({'/'.join(r['tokens'][:2])})", "chain": r.get("chain", "ethereum"), "address": a,
                  "weight": float(self.c["weight"])} for a, r in good[: int(self.c["max_wallets"])]]
+
+
+class Unlocks:
+    """فتح التوكنات القريب (Unlocks): من config.yaml (unlocks:) أو رابط JSON خاص (UNLOCKS_URL) أو DefiLlama إن توفّر.
+    لا يوجد مصدر مجاني مضمون؛ لذلك نقبل قائمتك الخاصة ونجرب DefiLlama بصمت."""
+
+    @staticmethod
+    def _ts(v) -> Optional[float]:
+        if v is None:
+            return None
+        x = to_float(v)
+        if x:
+            return x / 1000.0 if x > 1e11 else x
+        try:
+            dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
+            return (dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)).timestamp()
+        except ValueError:
+            return None
+
+    def __init__(self, http, cfg, url: Optional[str] = None):
+        self.http, self.cfg, self.url = http, cfg, url
+
+    def _rows(self, items) -> dict:
+        out: dict = {}
+        for it in items or []:
+            try:
+                sym, ts, pct = str(it["symbol"]).upper(), self._ts(it["date"]), to_float(it["pct"])
+            except (KeyError, TypeError):
+                continue
+            if ts and pct:
+                out[sym] = {"ts": ts, "pct": pct}
+        return out
+
+    def load(self, now: float, st: dict) -> dict:
+        c = st.setdefault("unlocks", {"ts": 0, "map": {}})
+        if now - c["ts"] < 12 * 3600 and c["map"]:
+            return c["map"]
+        m = self._rows(self.cfg.settings.get("unlocks"))
+        if self.url:
+            d = self.http.get_json(self.url, quiet=True, retries=1)
+            m.update(self._rows(d if isinstance(d, list) else ((d or {}).get("unlocks") if isinstance(d, dict) else None)))
+        d = self.http.get_json("https://api.llama.fi/emissions", quiet=True, retries=1)  # قد لا يتوفر مجاناً: يُتجاهل بصمت
+        for it in d if isinstance(d, list) else []:
+            try:
+                ne = it.get("nextEvent")
+                ne = ne[0] if isinstance(ne, list) and ne else ne
+                ts, tok, price, mcap = self._ts(ne.get("date")), to_float(ne.get("toUnlock")), to_float(it.get("tPrice")), to_float(it.get("mcap"))
+                sym = str(it.get("symbol") or "").upper()
+                if sym and ts and tok and price and mcap and sym not in m:
+                    m[sym] = {"ts": ts, "pct": tok * price / mcap * 100.0}
+            except (AttributeError, TypeError, KeyError):
+                continue
+        c["ts"], c["map"] = now, m
+        return m
 
 
 def g_state(glob: Optional[dict]) -> Optional[str]:
@@ -3680,6 +4033,10 @@ class Engine:
         self.protocols: dict = {}
         self.proto_rows: list = []
         self.ideas: list = []
+        self.unlocks_map: dict = {}
+        self._kl_calls = 0
+        self._ls_calls = 0
+        self.hl = None
         self.quant = None
         self.wallet_mult: dict = {}
         self.glob: dict = {}
@@ -4278,9 +4635,13 @@ class Engine:
                                                   "chains": {}, "dev": {}, "dev_ts": 0})
         if self._time_left() > 120:
             self.derivs = self._stage("derivs", M.derivs, {}) or {}
+            self._stage("oi_update", lambda: self._oi_update(now))
         if now - mc["ts"] >= float(self.cfg.get("macro.refresh_minutes")) * 60 and self._cg_ok("macro", now):
             mc["stable"] = self._stage("stable", M.stable_summary) or mc.get("stable")
             mc["dex"] = self._stage("dex_global", M.dex) or mc.get("dex")
+            oi_l = self._stage("oi_llama", getattr(M, "open_interest", lambda: None))
+            if oi_l and oi_l.get("t24"):
+                mc["oi_llama"] = oi_l["t24"]
             g = None
             gs = getattr(self.s.cg, "global_stats", None)
             if gs and self.budget.take(force=True):
@@ -4288,14 +4649,15 @@ class Engine:
             g = g or self._global_from_snapshot()
             if g:
                 mc["glob"] = g
-                oi = sum(x["oi_usd"] for x in self.derivs.values())
+                oi = sum(x["oi_usd"] for x in self.derivs.values() if x.get("oi_usd")) or (mc.get("oi_llama") or 0)
                 mc["hist"] = [h for h in mc["hist"] if now - h["ts"] <= 9 * 86400][-220:] + [
                     {"ts": now, "mcap": g["mcap"], "dom": g.get("btc_dom"), "oi": oi or None}]
             elif not (mc["stable"] or mc["dex"]):
                 self._cg_fail("macro", now)
             mc["ts"] = now
         self.glob = global_liquidity({"stable": mc.get("stable"), "glob": mc.get("glob"), "dex": mc.get("dex"),
-                                      "derivs": self.derivs}, mc["hist"], now)
+                                      "derivs": self.derivs,
+                                      "oi_total": (mc.get("oi_llama") or 0)}, mc["hist"], now)
         self._chains_refresh(mc, now)
         tvlg = self._chain_tvl_growth()
         self.chainflow, self.chain_scores, charts, fees = {}, {}, {}, {}
@@ -4397,20 +4759,134 @@ class Engine:
             if pts:
                 adj.append((f"حالة {st}", pts))
         fund = self.derivs.get(coin.symbol)
-        if fund:
+        if fund and fund.get("funding") is not None:
             c.meta["funding"] = fund["funding"]
             if fund["funding"] > float(qc["hot_funding"]):
                 adj.append(("تمويل محموم", -4.0))
+        self._deriv_signals(c, adj, now)
+        self._hl_signal(c, adj, now)
+        u = self.unlocks_map.get(coin.symbol)
+        uc = self.cfg.get("unlock")
+        if u and 0 <= u["ts"] - now <= float(uc["days"]) * 86400:
+            c.meta["unlock"] = u
+            days_left = (u["ts"] - now) / 86400.0
+            if u["pct"] >= float(uc["block_pct"]):
+                c.meta["blocked"] = True
+                c.meta["why_blocked"] = f"فتح توكنات {u['pct']:.1f}% بعد {days_left:.0f} يوم"
+                log.info("حُجبت %s: %s", coin.symbol, c.meta["why_blocked"])
+            elif u["pct"] >= float(uc["warn_pct"]):
+                adj.append((f"فتح توكنات {u['pct']:.1f}% بعد {days_left:.0f}ي", -5.0))
         g = self.glob.get("score")
         if g is not None:
             m = round((g - 50.0) / 50.0 * float(qc["macro_max"]), 1)
             if abs(m) >= 0.5:
                 adj.append(("السيولة العالمية", m))
         c.features["accum"] = absorption_score(r, coin.ch1h, coin.ch24h) if r is not None else None
+        self._klines_features(c, adj)
         c.meta["evidence"] = self._evidence(c)
         if self.quant:
             adj += self.quant.adjust(c, g_state(self.glob), (self.stats.get(c.meta.get("sector_key") or "") or {}).get("stage"))
         c.meta["adj"] = adj
+
+    def _klines_features(self, c: Candidate, adj: list) -> None:
+        """VWAP (يومي/أسبوعي) وCVD الحقيقي من شموع البورصة لأفضل المرشحين: يحسّنان نقطة الدخول والتجميع الحقيقي."""
+        coin = c.coin
+        if not (self.live_ok and self.s.ex and coin.symbol in self.tickers):
+            return
+        if self._kl_calls >= int(self.cfg.get("quality.klines_top")):
+            return
+        self._kl_calls += 1
+        rows = self._stage("klines", lambda: self.s.ex.klines(coin.symbol, limit=170, pages=1))
+        if not rows or len(rows) < 48:
+            return
+        vw, cv = vwap_stats(rows), cvd_stats(rows)
+        c.meta["vw"], c.meta["cvd"] = vw, cv
+        if vw and vw["sd24"] > 0:
+            z = (coin.price - vw["vw24"]) / vw["sd24"]
+            c.meta["vw_z"] = z
+            if z >= 2.0:
+                adj.append(("ممتد فوق VWAP", -4.0))
+            elif z <= -0.5 and cv and cv["cvd6"] > 0.03:
+                adj.append(("أسفل VWAP مع شراء فاعل", 2.0))
+        if cv:
+            if abs(coin.ch24h or 0.0) < 3.0 and cv["cvd6"] >= 0.06:
+                c.features["accum"] = max(c.features.get("accum") or 0.0, clip(cv["cvd6"] / 0.15))
+                adj.append(("CVD: تجميع حقيقي", 3.0))
+                c.reasons.append((5, f"📈 CVD +{cv['cvd6'] * 100:.0f}% شراء فاعل مع سعر ثابت (تجميع حقيقي)"))
+            elif (coin.ch24h or 0.0) >= 3.0 and cv["cvd6"] <= -0.08:
+                adj.append(("ضغط بيع فاعل (CVD)", -4.0))
+                c.meta["cvd_neg"] = True
+
+    def _oi_update(self, now: float) -> None:
+        oi = self.state.data.setdefault("oi", {})
+        for sym, v in self.derivs.items():
+            u = v.get("oi_usd")
+            if u and u >= 3e6:
+                h = oi.setdefault(sym, [])
+                if not h or now - h[-1][0] >= 1500:
+                    h.append([now, u])
+                    oi[sym] = h[-60:]
+
+    def _oi_chg(self, sym: str, hours: float, now: float) -> Optional[float]:
+        h = self.state.data.get("oi", {}).get(sym)
+        if not h or len(h) < 2:
+            return None
+        target = now - hours * 3600
+        ref = min(h, key=lambda x: abs(x[0] - target))
+        if abs(ref[0] - target) > hours * 3600 * 0.5 or ref[1] <= 0:
+            return None
+        return (h[-1][1] / ref[1] - 1.0) * 100.0
+
+    def _deriv_signals(self, c: Candidate, adj: list, now: float) -> None:
+        """العقود الآجلة: OI صاعد + سعر ثابت + تمويل هادئ = تجميع؛ OI يقفز + تمويل مرتفع + سعر صاعد = رافعة جماعية (تصريف)."""
+        coin, qc = c.coin, self.cfg.get("quality")
+        d = self.derivs.get(coin.symbol)
+        if not d:
+            return
+        f, chg6 = d.get("funding"), self._oi_chg(coin.symbol, 6, now)
+        ch24 = coin.ch24h or 0.0
+        c.meta["deriv"] = {"funding": f, "oi_usd": d.get("oi_usd"), "oi_chg6": chg6}
+        if chg6 is not None and chg6 >= 8.0 and ch24 <= 3.0 and (coin.ch1h or 0.0) >= -1.0 and (f is None or f <= 20.0):
+            adj.append(("OI↑ مع سعر ثابت وتمويل هادئ", 3.0))
+            c.features["accum"] = max(c.features.get("accum") or 0.0, 0.6)
+            c.reasons.append((5, f"📊 الفائدة المفتوحة +{chg6:.0f}% (6س) والسعر ثابت وتمويل هادئ: تجميع آجل"))
+        elif chg6 is not None and ch24 >= 5.0 and chg6 >= 15.0 and f is not None and f >= 50.0:
+            adj.append(("رافعة جماعية (OI↑ + تمويل مرتفع)", -6.0))
+            c.meta["lev_hot"] = True
+        if self.s.macro and hasattr(self.s.macro, "longshort") and self._ls_calls < int(qc.get("ls_top", 4)) and self.live_ok:
+            self._ls_calls += 1
+            ratio = self._stage("longshort", lambda: self.s.macro.longshort(coin.symbol))
+            if ratio:
+                c.meta["deriv"]["ls"] = ratio
+                if ratio >= 2.5:
+                    adj.append(("لونغ مزدحم (Long/Short)", -3.0))
+                elif ratio <= 0.8 and ch24 >= -1.0:
+                    adj.append(("شورت مزدحم: وقود صعود محتمل", 2.0))
+
+    def _hl_signal(self, c: Candidate, adj: list, now: float) -> None:
+        hl = self.hl.signal(c.coin.symbol, now) if self.hl else None
+        if not hl:
+            return
+        hc = self.cfg.get("hl")
+        c.meta["hl"] = hl
+        if hl["longs"] >= int(hc["min_long"]) and hl["net"] >= float(hc["min_net"]):
+            c.features["whale"] = max(c.features.get("whale") or 0.0, clip(hl["net"] / 2_000_000.0))
+            c.kinds.add("whale")
+            c.reasons.append((0, f"🐋 Hyperliquid: {hl['longs']} من أفضل المتداولين ربحاً Long ({fmt_usd(hl['net'])})"
+                                 + (f" · {hl['opens']} فتحوا حديثاً" if hl["opens"] else "")))
+            adj.append(("حيتان Hyperliquid Long", 3.0))
+        elif hl["shorts"] >= int(hc["min_long"]) and hl["net"] <= -float(hc["min_net"]):
+            adj.append(("حيتان Hyperliquid Short", -5.0))
+
+    def _hl_exit(self, now: float) -> None:
+        if not self.hl:
+            return
+        tz = self.cfg.get("run.timezone")
+        for p in self.state.data["open"]:
+            sig = self.hl.signal(p["symbol"], now)
+            if sig and sig["closes"] >= int(self.cfg.get("hl.min_long")) and self._warn(f"hlx:{p['id']}", now):
+                self._send(format_warning(p["symbol"], "dump", [f"{sig['closes']} من أفضل متداولي Hyperliquid أغلقوا/خفّضوا Long على {p['symbol']}",
+                                                                 "الحيتان تخرج: فكّر بجني الربح"], True, tz))
 
     def _explain(self, c: Candidate, s: float) -> dict:
         pos = [(FEATURE_AR.get(k, k), p) for k, p in contributions(PRIOR, c.features)[:5] if p >= 1.0]
@@ -4425,6 +4901,7 @@ class Engine:
         return {"attrib": {"pos": pos, "neg": neg}, "prob": calibrated_probability(self.state.data["closed"], s),
                 "state": c.meta.get("state"), "glob": self.glob, "path": self._path(c), "quality": c.meta.get("quality"),
                 "whale_score": c.meta.get("whale_score"), "manip": c.meta.get("manip"), "sm24": c.meta.get("sm24"),
+                "vwap": c.meta.get("vw"), "vw_z": c.meta.get("vw_z"), "cvd": c.meta.get("cvd"),
                 "bt": bt if bt and bt.get("n", 0) >= 10 else None}
 
     # ------------------------------------------------------------------ التشغيل
@@ -4440,7 +4917,11 @@ class Engine:
         self.deadline = time.time() + float(self.cfg.get("run.time_budget_sec"))
         self.budget = Budget(d, self.cfg, now, monthly=float(self.cfg.get("paprika.monthly_budget")) if self.bulk else None)
         self.members, self.byid = {}, {}
-        self.discovery = Discovery(self.cfg, d, self.s.eth)
+        self.discovery = Discovery(self.cfg, d, self.s.eth, getattr(self.s.xfer, "rpc", None))
+        self.unlocks_map = (self._stage("unlocks", lambda: Unlocks(self.s.http, self.cfg, _clean_secret(os.environ.get("UNLOCKS_URL")) or None).load(now, d), {})
+                            if self.s.http else {})
+        if self.s.http and self.cfg.get("hl.enabled"):
+            self.hl = HLWhales(self.s.http, self.cfg, d)
         if self.db:
             self._stage("quant", lambda: self._quant_start(now))
         self.whale = WhaleBot(self.cfg, self.s.xfer, self.s.sol, self.s.dex, d, extra_wallets=self.discovery.wallets(),
@@ -4452,6 +4933,8 @@ class Engine:
         self.summary["live"] = (self.s.ex.src if self.live_ok else None)
 
         self.protocols = self._stage("protocols", lambda: self._protocols(now), {})
+        if self.hl:
+            self._stage("hl", lambda: self.hl.refresh(now, self._time_left() - 120))
         valid = None if self.bulk else self._stage("categories", lambda: self._valid_categories(now))
         if self.bulk:
             sector_data, natives = self._stage("market", lambda: self._load_market_bulk(now), ({}, {}))
@@ -4509,6 +4992,7 @@ class Engine:
             self._dbx(self._db_wallet_events, events, now)
         self.summary["wallets"] = {"checked": self.whale.checked, "failed": list(self.whale.failed)}
         self._stage("distribution", lambda: self._distribution(now, events, flows))
+        self._stage("hl_exit", lambda: self._hl_exit(now))
         self._stage("whale_only", lambda: self._add_whale_only(events, merged))
 
         for c in merged.values():
@@ -4617,6 +5101,9 @@ class Engine:
                 if self._send(format_quant_report(self.quant.report(), self.cfg.get("run.timezone"))):
                     d["meta"]["last_quant"] = now
 
+        hot = any(x.get("hot") for x in stats.values())
+        d["meta"]["last_full"] = now
+        d["meta"]["quiet"] = bool(not d["open"] and not hot and (self.glob or {}).get("state") != "ENTERING")
         self._heartbeat(now, stats)
         self._report_errors(now)
         self.summary["cg"] = {"fresh": len(self.fresh_keys), "tokens": round(d["cg"]["tokens"], 1),
@@ -4843,10 +5330,16 @@ class Engine:
         flow = estimate_flow(c.meta.get("whale_usd", 0.0), vol_ref, float(tc["flow_share"]))
         wall_usd = max(float(tc["wall_min_usd"]), float(tc["wall_vs_volume"]) * vol_ref)
         dv = c.meta.get("daily_vol") or float(rc["default_daily_vol"])
+        vw = c.meta.get("vw")
         plan = build_plan(coin.price, coin.spark, dv, c.meta.get("gap_pct"), flow, book, dex.get("liq", 0.0), wall_usd,
-                          tc, rc, self.K.mfe())
+                          tc, rc, self.K.mfe(), vw=vw)
         lo = max(plan["stop"] * 1.01, coin.price * (1 - min(0.35 * plan["stop_pct"], 3.0) / 100.0))
-        plan["entry"] = (lo, coin.price * 1.003)
+        hi, note, z = coin.price * 1.003, None, c.meta.get("vw_z")
+        if vw and z is not None and z > 0.8:  # السعر فوق VWAP بوضوح: أفضل دخول عند ارتداد نحوه لا مطاردة
+            hi = min(hi, max(vw["vw24"] + 0.6 * vw["sd24"], coin.price * 0.985))
+            lo = max(plan["stop"] * 1.01, hi * 0.985)
+            note = "انتظر ارتداداً نحو VWAP"
+        plan["entry"], plan["entry_note"] = (lo, hi), note
         c.meta["plan"] = plan
         if dex or book:
             c.meta["quality"] = liquidity_quality(book, dex or None, int(dex.get("pools", 1)) if dex else 0, coin.mcap)
@@ -4911,7 +5404,7 @@ class Engine:
         for s in open_sigs:
             tk = self.tickers.get(s["symbol"])
             ref = s.get("last") or s["entry"]
-            if tk and ref and abs(tk["price"] / ref - 1.0) <= 0.4:
+            if tk and ref and 0.4 <= tk["price"] / ref <= 3.0:  # فلتر هوية: رمز مشترك لعملة أخرى يبعد عشرات الأضعاف
                 out[s["id"]] = tk["price"]
             else:
                 need.append(s)
@@ -5134,8 +5627,9 @@ class Engine:
             head += f"  ⏳ فوق <code>${fmt_price(c.coin.price * 1.008)}</code>"
         else:
             head += f"  📍 <code>${fmt_price(lo)}</code>–<code>{fmt_price(hi)}</code>"
-        return [head, "   🎯 " + " · ".join(f"<code>${fmt_price(t['price'])}</code>" for t in p["targets"][:3])
-                + f"  <i>(+{'/'.join(f'{t['pct']:.0f}' for t in p['targets'][:3])}%)</i>",
+        pcts = "/".join("%.0f" % t["pct"] for t in p["targets"][:3])
+        prices = " · ".join("<code>$%s</code>" % fmt_price(t["price"]) for t in p["targets"][:3])
+        return [head, f"   🎯 {prices}  <i>(+{pcts}%)</i>",
                 f"   🛑 <code>${fmt_price(p['stop'])}</code> <b>−{p['stop_pct']:.1f}%</b>"]
 
     def _heartbeat(self, now: float, stats: dict) -> None:
@@ -5207,7 +5701,7 @@ class Engine:
 # selftest
 # ======================================================================
 REQUIRED_KEYS = {
-    "run": ["min_score", "max_alerts_per_run", "cooldown_hours", "timezone", "heartbeat_hours", "notify_outcomes",
+    "run": ["quiet_interval_minutes", "min_score", "max_alerts_per_run", "cooldown_hours", "timezone", "heartbeat_hours", "notify_outcomes",
             "notify_errors", "dex_confirm_top", "time_budget_sec", "flex_score", "flex_evidence", "max_flex_per_run", "watch_floor", "max_watch"],
     "universe": ["min_market_cap", "max_market_cap", "min_volume_24h", "per_page"],
     "gates": ["max_coin_24h", "max_coin_1h", "flex_max_24h", "flex_max_1h"],
@@ -5218,8 +5712,10 @@ REQUIRED_KEYS = {
               "lesson_cap", "total_cap", "apply_adjustments", "auto_thresholds", "calib_min", "wallet_min_n", "report_hours",
               "retention_days", "obs_days"],
     "db": ["path"],
+    "unlock": ["days", "block_pct", "warn_pct"],
+    "hl": ["enabled", "top_n", "min_account", "min_pnl", "poll_per_run", "min_position", "min_long", "min_net"],
     "chainflow": ["refresh_hours", "max_per_run", "min_sector_score", "min_tvl_growth", "max_groups"],
-    "quality": ["min_quality", "warn_manip", "block_manip", "hot_funding", "macro_max"],
+    "quality": ["klines_top", "ls_top", "min_quality", "warn_manip", "block_manip", "hot_funding", "macro_max"],
     "rotation": ["enabled", "min_source_heat", "min_conf", "window_low", "window_high", "max_alerts_per_run", "cooldown_hours",
                  "max_coins", "prior_lag_h", "prior_corr"],
     "sector": ["hot_heat", "min_breadth", "laggard_gap", "laggard_max_24h", "min_corr", "max_7d_dump"],
@@ -5283,8 +5779,10 @@ def validate_config(cfg) -> tuple:
         if key in seen:
             warns.append(f"محفظة مكررة: {w.get('label')}")
         seen.add(key)
-        if not 0 < float(w.get("weight", 1.0)) <= 1.0:
-            errors.append(f"وزن خارج (0,1]: {w.get('label')}")
+        if not 0 <= float(w.get("weight", 1.0)) <= 1.0:
+            errors.append(f"وزن خارج [0,1]: {w.get('label')}")
+        if str(w.get("role", "whale")).lower() not in ("whale", "fund", "mm"):
+            errors.append(f"دور محفظة غير معروف (whale/fund/mm): {w.get('label')}")
     for n, a in (cfg.whales.get("exchanges") or {}).items():
         if not EVM_ADDR.match(str(a)):
             errors.append(f"عنوان منصة غير صالح: {n}")
@@ -5407,6 +5905,12 @@ class _FakeMacro:
 
     def commits(self, repo):
         return {"last4": 120, "prev4": 90, "growth": 0.33}
+
+    def open_interest(self):
+        return {"t24": 3.0e10, "c1": 1.0, "c7": 5.0, "prots": []}
+
+    def longshort(self, base):
+        return 1.2
 
 
 class _FakeDex:
@@ -6335,7 +6839,7 @@ def _t_db_store(tmp):
     assert c["runs"] == 1 and c["sector_scans"] >= 5 and c["observations"] >= 1 and c["trades"] == 1, c
     t = db.q("SELECT * FROM trades")[0]
     assert t["symbol"] == "LAG" and t["tier"] == "A" and t["ts_close"] is None and t["entry"] > 0 and json.loads(t["targets"])
-    svc.ex._t["LAG"]["price"] *= 1.35  # الصعود يحقق كل الأهداف
+    svc.ex._t["LAG"]["price"] *= 1.5  # الصعود يحقق كل الأهداف
     holder["t"] += 3600
     Engine(eng.cfg, state, svc, now_fn=lambda: holder["t"]).run()
     t = db.q("SELECT * FROM trades")[0]
@@ -6452,6 +6956,342 @@ def _t_sql_guard():
         assert not safe_sql(bad), bad
 
 
+def _pair_info(addr, sym, price=2.0, pair=None, chain="ethereum"):
+    return {"chainId": chain, "baseToken": {"address": addr, "symbol": sym, "name": sym}, "priceUsd": str(price),
+            "liquidity": {"usd": 900000}, "marketCap": 5e7, "fdv": 6e7, "volume": {}, "txns": {}, "priceChange": {},
+            "pairAddress": pair or ("0x" + "99" * 20)}
+
+
+class _MultiDex:
+    def __init__(self, infos):
+        self.infos = infos
+
+    def tokens(self, chain, addrs):
+        return [self.infos.get(a) or self.infos[a.lower()] for a in addrs if a in self.infos or a.lower() in self.infos]
+
+    def search(self, q):
+        return []
+
+
+class _TxXfer:
+    def __init__(self, txs):
+        self.txs = txs
+
+    def supports(self, chain):
+        return True
+
+    def wallet(self, chain, addr, since_ts=None, now=None):
+        return list(self.txs)
+
+    def contract(self, chain, contract):
+        return []
+
+
+def _t_whale_classification():
+    W, P = "0x" + "ab" * 20, "0x" + "99" * 20
+    cex, router, eoa = "0x28c6c06298d514db089934071355e5743bf21d60", "0x7a250d5630b4cf539739df2c5dacb4c659f2488d", "0x" + "cd" * 20
+    toks = {k: "0x" + f"{i + 1:02d}" * 20 for i, k in enumerate("ABCDEF")}
+    now = 1_800_000_000
+
+    def tx(sym_key, frm, to, amount, h, sym=None):
+        return {"timeStamp": str(now - 60), "from": frm, "to": to, "value": str(int(amount * 10 ** 18)), "tokenDecimal": "18",
+                "tokenSymbol": sym or sym_key, "contractAddress": toks[sym_key] if sym is None else "0x" + "fe" * 20, "hash": h}
+    txs = [tx("A", P, W, 80000, "0xh1"),                     # شراء مباشر من المجمع
+           tx("B", eoa, W, 100000, "0xh2"),                    # تحويل من محفظة أخرى: ليس شراءً
+           tx("C", cex, W, 90000, "0xh3"),                     # سحب من منصة
+           tx("D", eoa, W, 70000, "0xh4"),                     # شراء: دُفع USDC في المعاملة نفسها
+           tx("D", W, "0x" + "ee" * 20, 150000, "0xh4", sym="USDC"),
+           tx("E", router, W, 80000, "0xh5"), tx("E", W, router, 79500, "0xh6"),   # اشترى ثم باع تقريباً كله
+           tx("F", W, cex, 90000, "0xh7")]                      # إيداع في منصة
+    cfg = _st_cfg()
+    infos = {a: _pair_info(a, k, 2.0, pair=P) for k, a in toks.items()}
+    st = {"wallets": {"evm": {}, "sol": {}}}
+    cfg.whales = {"exchanges": {}, "wallets": [{"label": "W", "chain": "ethereum", "address": W, "weight": 1.0}]}
+    ev = {e["symbol"]: e for e in WhaleBot(cfg, _TxXfer(txs), None, _MultiDex(infos), st).scan_wallets(now - 30)}
+    assert ev["A"]["kind"] == "accumulation" and ev["A"]["via"] == "swap" and abs(ev["A"]["usd"] - 160000) < 1
+    assert "B" not in ev, "تحويل داخلي حُسب تجميعاً"
+    assert ev["C"]["kind"] == "exchange_outflow" and ev["D"]["kind"] == "accumulation" and "E" not in ev
+    assert ev["F"]["kind"] == "exchange_inflow"
+    cfg.whales["wallets"][0]["role"] = "mm"   # صانع سوق: لا تجميع، لكن إيداع المنصة يبقى إنذاراً
+    st2 = {"wallets": {"evm": {}, "sol": {}}}
+    ev2 = {e["symbol"]: e["kind"] for e in WhaleBot(cfg, _TxXfer(txs), None, _MultiDex(infos), st2).scan_wallets(now - 30)}
+    assert ev2 == {"F": "exchange_inflow"}, ev2
+    lab = load_labels()
+    assert len(lab["cex"]) > 300 and cex in lab["cex"] and router in lab["router"] and len(lab["mm"]) >= 5
+
+
+class _SolRpc:
+    def __init__(self, seq):
+        self.seq = list(seq)
+
+    def token_balances(self, owner):
+        return dict(self.seq.pop(0))
+
+
+def _t_solana_confirmation():
+    mint = "So1Mint" + "1" * 30
+    usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+    info = {mint.lower(): {"chainId": "solana", "baseToken": {"address": mint, "symbol": "NEWT", "name": "Newt"}, "priceUsd": "2.0",
+                           "liquidity": {"usd": 900000}, "marketCap": 5e7, "fdv": 6e7, "volume": {}, "txns": {}, "priceChange": {},
+                           "pairAddress": "p"}}
+    cfg = _st_cfg()
+    addr = "HwDkuDCUipJHHKodBBCjffFvrjhmd4iVVh7fq25fShvt"
+    cfg.whales = {"exchanges": {}, "wallets": [{"label": "S", "chain": "solana", "address": addr, "weight": 1.0}]}
+    dex = _MultiDex({mint.lower(): info[mint.lower()]})
+    for seq, expect_via, expect_w in (([{usdc: 500000.0}, {usdc: 300000.0, mint: 100000.0}], "swap", 1.0),
+                                       ([{usdc: 500000.0}, {usdc: 500000.0, mint: 100000.0}], "unconfirmed", 0.3)):
+        st = {"wallets": {"evm": {}, "sol": {}}}
+        wb = WhaleBot(cfg, None, _SolRpc(seq), dex, st)
+        assert wb.scan_wallets(1.0) == []           # لقطة الأساس
+        ev = wb.scan_wallets(2.0)
+        assert len(ev) == 1 and ev[0]["via"] == expect_via and abs(ev[0]["weight"] - expect_w) < 1e-9, ev
+
+
+def _t_vwap_cvd_plan():
+    rows = []
+    for i in range(170):
+        p = 100.0 + (i % 5) * 0.2
+        qv = 1e6
+        tb = qv * (0.66 if i >= 164 else 0.5)    # آخر 6 ساعات: مشترٍ فاعل مهيمن
+        rows.append([i * 3600000, p, p + 0.4, p - 0.4, p, qv, tb])
+    vw, cv = vwap_stats(rows), cvd_stats(rows)
+    assert abs(vw["vw24"] - 100.4) < 0.6 and vw["sd24"] > 0 and abs(vw["vw7"] - vw["vw24"]) < 1.0
+    assert cv["cvd6"] > 0.25 and abs(cv["cvd24"]) < 0.12 and cv["tbr6"] > 0.6
+    assert cvd_stats([r[:6] for r in rows]) is None and vwap_stats(rows[:10]) is None      # بلا بيانات المشتري الفاعل: لا CVD
+    cfg = _st_cfg()
+    spark = [100.0 + (i % 7) * 0.5 for i in range(168)]
+    vwd = {"vw24": 100.0, "sd24": 2.0, "vw7": 94.0, "sd7": 3.0}
+    plan = build_plan(100.0, spark, 5.0, 8.0, 100000.0, None, 600000.0, 40000.0, cfg.get("targets"), cfg.get("risk"), None, vw=vwd)
+    assert any("VWAP" in t["basis"] for t in plan["targets"]) or any("VWAP" in plan["stop_basis"] for _ in [0]), plan
+    assert "VWAP" in plan["stop_basis"] and plan["stop"] < 94.0, plan["stop_basis"]
+    # مع cvd: تجميع حقيقي عندما يكون السعر ثابتاً
+    eng, svc, state, _ = _st_engine(tempfile.mkdtemp())
+
+    class Ex:
+        def klines(self, base, limit=170, pages=1):
+            return rows
+    svc.ex = Ex()
+    eng.s.ex = svc.ex
+    eng.live_ok, eng.tickers = True, {"LAG": {"price": 100.2, "ch24": 0.5, "qvol": 1e6, "src": "x"}}
+    coin = Coin("lag", "LAG", "Lag", 100.2, 5e7, 1e6, 0.1, 0.5, 1.0)
+    cand = Candidate(coin=coin)
+    adj: list = []
+    eng._klines_features(cand, adj)
+    assert any("CVD" in a[0] for a in adj) and (cand.features.get("accum") or 0) >= 0.4 and cand.meta["vw"], adj
+    far = Coin("lag", "LAG", "Lag", 112.0, 5e7, 1e6, 0.1, 0.5, 1.0)
+    c2 = Candidate(coin=far)
+    eng._kl_calls = 0
+    a2: list = []
+    eng._klines_features(c2, a2)
+    assert any("ممتد فوق VWAP" in a[0] for a in a2), a2
+
+
+def _t_deriv_signals():
+    eng, svc, state, _ = _st_engine(tempfile.mkdtemp())
+    now = NOW0
+    eng.live_ok = False
+    state.data["oi"] = {"LAG": [[now - 6 * 3600, 1.5e7], [now - 1800, 2.0e7]], "HOT": [[now - 6 * 3600, 1.0e7], [now - 1800, 1.3e7]]}
+    eng.derivs = {"LAG": {"funding": 5.0, "oi_usd": 2e7}, "HOT": {"funding": 90.0, "oi_usd": 1.3e7}}
+    assert abs(eng._oi_chg("LAG", 6, now) - 33.3) < 1.0
+    c = Candidate(coin=Coin("lag", "LAG", "Lag", 1.0, 5e7, 1e6, 0.2, 0.8, 1.0))
+    a: list = []
+    eng._deriv_signals(c, a, now)
+    assert any("OI↑" in x[0] for x in a) and (c.features.get("accum") or 0) >= 0.6, a
+    h = Candidate(coin=Coin("hot", "HOT", "Hot", 1.0, 5e7, 1e6, 1.0, 8.0, 5.0))
+    b: list = []
+    eng._deriv_signals(h, b, now)
+    assert any("رافعة جماعية" in x[0] for x in b) and h.meta["lev_hot"], b
+    m = Macro(_RawHttp({}), None)
+    assert m._derivs_hl() == {}
+    http = _RawHttp({"hl": [{"universe": [{"name": "BTC"}, {"name": "kPEPE"}]}, [{"markPx": "60000", "openInterest": "10", "funding": "0.0000125"},
+                                                                                  {"markPx": "0.01", "openInterest": "1e9", "funding": "-0.00001"}]],
+                     "okx": {"data": [{"instId": "ARB-USDT-SWAP", "oiUsd": "5e7"}, {"instId": "ARB-USD-SWAP", "oiUsd": "1"}]},
+                     "gate_t": [{"contract": "SOL_USDT", "mark_price": "150", "total_size": "1000000", "funding_rate": "0.0001"}],
+                     "gate_c": [{"name": "SOL_USDT", "quanto_multiplier": "1"}]})
+    d = Macro(http, None).derivs()
+    assert abs(d["BTC"]["funding"] - 10.95) < 0.05 and "PEPE" in d and d["ARB"]["oi_usd"] == 5e7 and abs(d["SOL"]["oi_usd"] - 1.5e8) < 1
+    assert Macro(_RawHttp({}), None).derivs() == {}
+
+
+class _RawHttp:
+    """http وهمي يرد حسب المسار."""
+
+    def __init__(self, data):
+        self.data = data
+
+    def get_json(self, url, params=None, headers=None, retries=3, quiet=False):
+        if "okx.com" in url and "open-interest" in url:
+            return self.data.get("okx")
+        if "gateio" in url and "tickers" in url:
+            return self.data.get("gate_t")
+        if "gateio" in url and "contracts" in url:
+            return self.data.get("gate_c")
+        if "leaderboard" in url:
+            return self.data.get("lb")
+        if "stablecoincharts" in url:
+            return self.data.get("sc")
+        if "overview" in url:
+            return self.data.get("ov")
+        if "emissions" in url:
+            return self.data.get("em")
+        return None
+
+    def get_text(self, *a, **k):
+        return None
+
+    def post_json(self, url, payload, headers=None, retries=3, quiet=False):
+        if payload.get("type") == "metaAndAssetCtxs":
+            return self.data.get("hl")
+        if payload.get("type") == "clearinghouseState":
+            f = self.data.get("pos")
+            return f(payload["user"]) if f else None
+        return None
+
+
+def _t_hl_whales():
+    addrs = ["0x" + f"{i:02x}" * 20 for i in range(1, 6)]
+    lb = {"leaderboardRows": [{"ethAddress": a, "accountValue": "5000000",
+                               "windowPerformances": [["day", {"pnl": "1"}], ["month", {"pnl": str(900000 - i * 1000)}]]}
+                              for i, a in enumerate(addrs)] + [{"ethAddress": "0x" + "ff" * 20, "accountValue": "10",
+                                                                  "windowPerformances": [["month", {"pnl": "-5"}]]}]}
+    state = {"phase": 1}
+
+    def pos(addr):
+        usd = 800000.0 if state["phase"] == 1 else 100000.0
+        return {"assetPositions": [{"position": {"coin": "ARB", "szi": "1000", "positionValue": str(usd)}},
+                                   {"position": {"coin": "BTC", "szi": "-1", "positionValue": "300000"}}]}
+    http = _RawHttp({"lb": lb, "pos": pos})
+    cfg = _st_cfg()
+    sd: dict = {}
+    hl = HLWhales(http, cfg, sd)
+    hl.refresh(NOW0)
+    assert len(sd["hl"]["lb"]) == 5 and "0x" + "ff" * 20 not in sd["hl"]["lb"]      # فلتر الحجم والربح
+    sig = hl.signal("ARB", NOW0)
+    assert sig["longs"] == 5 and sig["net"] == 4_000_000.0 and sig["opens"] == 5
+    assert hl.signal("BTC", NOW0)["shorts"] == 5 and hl.signal("DOGE", NOW0) is None
+    eng, svc, st, holder = _st_engine(tempfile.mkdtemp())
+    eng.hl = hl
+    c = Candidate(coin=Coin("arb", "ARB", "Arbitrum", 1.0, 5e8, 1e7, 0.2, 0.5, 1.0))
+    adj: list = []
+    eng._hl_signal(c, adj, NOW0)
+    assert "whale" in c.kinds and c.features["whale"] >= 1.0 and any("Hyperliquid" in x[0] for x in adj) and any("Hyperliquid" in t for _, t in c.reasons)
+    # إغلاق الحيتان: تحذير لصفقة مفتوحة
+    state["phase"] = 2
+    hl.refresh(NOW0 + 1800)
+    assert hl.signal("ARB", NOW0 + 1800)["closes"] == 5
+    st.data["open"].append({"id": 9, "symbol": "ARB", "coin_id": "arb", "entry": 1.0, "ts": NOW0, "hi": 1.0, "last": 1.0, "hit": 0, "targets": [],
+                            "stop_cur": 0.9, "src": {"src": "cg", "id": "arb"}, "kinds": [], "sectors": [], "features": {}, "score": 50,
+                            "stop": 0.9, "stop_pct": 5.0, "tier": "A", "size": 1.0})
+    eng._hl_exit(NOW0 + 1800)
+    assert [m for m in svc.notifier.sent if "Hyperliquid" in m and "🔴" in m]
+    assert HLWhales(_RawHttp({}), cfg, {}).positions("0x1") is None
+
+
+def _t_unlocks_and_defillama_parsing():
+    soon = datetime.fromtimestamp(NOW0 + 3 * 86400, timezone.utc).strftime("%Y-%m-%d")
+    cfg = _st_cfg()
+    cfg.settings["unlocks"] = [{"symbol": "LAG", "date": soon, "pct": 2.0}, {"symbol": "OLD", "date": "2020-01-01", "pct": 5.0}]
+    um = Unlocks(_RawHttp({"em": [{"symbol": "ZZZ", "tPrice": 2.0, "mcap": 1e8, "nextEvent": {"date": NOW0 + 86400, "toUnlock": 1e6}}]}), cfg, None).load(NOW0, {})
+    assert um["LAG"]["pct"] == 2.0 and abs(um["ZZZ"]["pct"] - 2.0) < 1e-6
+    eng, svc, state, _ = _st_engine(tempfile.mkdtemp())
+    eng.unlocks_map = um
+    c = Candidate(coin=Coin("lag", "LAG", "Lag", 1.0, 5e7, 1e6, 0.1, 0.5, 1.0))
+    eng.live_ok = False
+    eng.quant = None
+    eng.stats, eng.glob = {}, {}
+    eng._reset_unlock_test = True
+    adj: list = []
+    # نفحص منطق الحجب مباشرة عبر _finalize (يحتاج الحد الأدنى من الحالة)
+    eng.att = Attention(state.data, eng.cfg, NOW0)
+    eng.budget = Budget(state.data, eng.cfg, NOW0)
+    eng.chain_scores = {}
+    eng.brain = Brain(eng.cfg, state.data)
+    c.features = {"sector": 0.5}
+    eng._finalize(c, NOW0)
+    assert c.meta.get("blocked") and "فتح توكنات" in c.meta["why_blocked"], c.meta
+    c2 = Candidate(coin=Coin("o", "OLD", "Old", 1.0, 5e7, 1e6, 0.1, 0.5, 1.0))
+    c2.features = {"sector": 0.5}
+    eng._finalize(c2, NOW0)
+    assert not c2.meta.get("blocked")
+    # تحليل DefiLlama: بدون مجاميع علوية، وبدون totalCirculatingUSD
+    ov = Macro(_RawHttp({"ov": {"protocols": [{"category": "Dexs", "total24h": 100.0, "change_7d": 10.0, "change_1d": 1.0},
+                                              {"category": "Lending", "total24h": 300.0, "change_7d": 30.0, "change_1d": 3.0}]}}), None).dex("solana")
+    assert ov["t24"] == 400.0 and abs(ov["c7"] - 25.0) < 1e-6 and abs(ov["c1"] - 2.5) < 1e-6
+    sc = [{"date": str(1_700_000_000 + i * 86400), "totalCirculating": {"peggedUSD": 1e9 * (1 + 0.01 * i)}} for i in range(12)]
+    ch = Macro(_RawHttp({"sc": sc}), None).stable_chart("Solana")
+    assert ch and ch["d1_pct"] > 0 and ch["d7_pct"] > ch["d1_pct"]
+    assert Macro(_RawHttp({"ov": {"foo": 1}}), None).dex() is None
+
+
+def _t_discovery_any_chain():
+    cfg = _st_cfg()
+    cfg.settings["discovery"].update(min_usd=50000, min_hits=2)
+    buyer, other = "0x" + "b1" * 20, "0x" + "b2" * 20
+
+    class Rpc:
+        def token_window(self, chain, token, t0, t1, now):
+            return [{"value": str(int(60000 * 1e18)), "tokenDecimal": "18", "from": "0x" + "99" * 20, "to": buyer},
+                    {"value": str(int(1000 * 1e18)), "tokenDecimal": "18", "from": "0x" + "99" * 20, "to": other}]
+    st: dict = {}
+    d = Discovery(cfg, st, None, Rpc())
+    pos = {"ts": NOW0, "entry": 1.0, "symbol": "AAA", "contract": {"chain": "base", "addr": "0x" + "a1" * 20, "pair": "0x" + "99" * 20}}
+    assert d.on_win(pos) == 1 and d.wallets() == []      # مرة واحدة لا تكفي
+    pos2 = dict(pos, symbol="BBB", contract={"chain": "base", "addr": "0x" + "a2" * 20, "pair": ""})
+    assert d.on_win(pos2) == 1
+    w = d.wallets()
+    assert len(w) == 1 and w[0]["address"] == buyer and w[0]["chain"] == "base"
+    assert d.on_win(dict(pos, contract=None)) == 0
+
+
+def _t_rpc_token_window():
+    tok, buyer = "0x" + "11" * 20, "0x" + "0" * 24 + "ab" * 20
+
+    class H:
+        def post_json(self, url, payload, headers=None, retries=1, quiet=False):
+            m = payload["method"]
+            if m == "eth_blockNumber":
+                return {"result": hex(1_000_000)}
+            if m == "eth_call":
+                return {"result": hex(6)}
+            if m == "eth_getLogs":
+                f = payload["params"][0]
+                assert f["address"] == tok and f["topics"] == [TRANSFER_TOPIC]
+                if not int(f["fromBlock"], 16) <= 999_000 <= int(f["toBlock"], 16):
+                    return {"result": []}
+                return {"result": [{"address": tok, "topics": [TRANSFER_TOPIC, "0x" + "0" * 24 + "99" * 20, buyer], "data": hex(5_000_000),
+                                    "blockNumber": hex(999_000), "transactionHash": "0xaa"}]}
+            return {}
+    out = RpcTransfers(H()).token_window("base", tok, 1_000_000.0 - 3 * 3600, 1_000_000.0 - 600, 1_000_000.0)
+    assert len(out) == 1 and out[0]["to"].endswith("ab" * 20) and int(out[0]["value"]) == 5_000_000 and out[0]["tokenDecimal"] == "6"
+    assert RpcTransfers(H()).token_window("nochain", tok, 0, 1, 2) is None
+
+
+def _t_quiet_skip_and_null_edge():
+    cfg = _st_cfg()
+    cfg.settings["run"]["quiet_interval_minutes"] = 20
+    d = default_state()
+    d["meta"].update(quiet=True, last_full=NOW0 - 600)
+    assert should_skip_quiet(cfg, d, NOW0, "schedule") and not should_skip_quiet(cfg, d, NOW0, "workflow_dispatch")
+    d["open"].append({"id": 1})
+    assert not should_skip_quiet(cfg, d, NOW0, "schedule")
+    d["open"].clear()
+    d["meta"]["last_full"] = NOW0 - 1300
+    assert not should_skip_quiet(cfg, d, NOW0, "schedule")
+    # اختبار الصفر: على بيانات عشوائية بحتة لا يجب أن تظهر ميزة إحصائية وهمية في محاكاة القاعدة
+    rng = np.random.default_rng(11)
+    R, n = [], 0
+    for g in range(14):
+        T, k = 900, 12
+        f = rng.normal(0, 0.006, T)
+        rets = f[None, :] + rng.normal(0, 0.008, (k, T))
+        C = 10 * np.exp(np.cumsum(rets, axis=1))
+        H, L = C * 1.004, C * 0.996
+        ev = _simulate_group(C, H, L, [f"S{i}" for i in range(k)], {"horizon_hours": 36}, 1.8, 4.0, 12.0)
+        R += [e["R"] for e in ev]
+    assert len(R) >= 30, len(R)
+    assert abs(float(np.mean(R))) < 0.3, (len(R), float(np.mean(R)))
+
+
 def run_offline_selftest(verbose: bool = True) -> tuple:
     import tempfile
     tmp = tempfile.mkdtemp()
@@ -6483,6 +7323,15 @@ def run_offline_selftest(verbose: bool = True) -> tuple:
               ("التنبيه المختصر الأنيق", _t_compact_message, True), ("الرادار المرن A/B/Watch + التقرير", _t_tiers_and_report, True), ("عزل الوضع التجريبي عن الحالة", _t_dry_run_isolated, True),
               ("الأسرار والتنظيف وأداة doctor", _t_secrets_and_doctor, False), ("بديل RPC لمحافظ EVM (بلا حجب)", _t_rpc_transfers, False),
               ("رسالة الضخ والملخص الدوري", _t_mint_and_digest, True), ("تيليجرام: رجوع لنص عادي عند رفض HTML", _t_telegram_fallback, False),
+              ("الحيتان: شراء حقيقي مقابل تحويل داخلي + صناع السوق + قوائم المنصات", _t_whale_classification, False),
+              ("سولانا: تأكيد الشراء بنقص المستقرات", _t_solana_confirmation, False),
+              ("VWAP وCVD ومنطقة الدخول والوقف", _t_vwap_cvd_plan, False),
+              ("العقود الآجلة: OI/تمويل/رافعة من 3 مصادر", _t_deriv_signals, False),
+              ("حيتان Hyperliquid: Long جماعي وإغلاق جماعي", _t_hl_whales, False),
+              ("فتح التوكنات وتحليل DefiLlama المتسامح", _t_unlocks_and_defillama_parsing, False),
+              ("اكتشاف المحافظ الذكية على أي شبكة (RPC)", _t_discovery_any_chain, False),
+              ("سجلات التوكن عبر RPC", _t_rpc_token_window, False),
+              ("تخطي السوق الهادئ + اختبار الصفر على بيانات عشوائية", _t_quiet_skip_and_null_edge, False),
               ("توقع الانتقال داخل الخط الكامل بلا تكرار", _t_rotation_pipeline, True), ("التحصين الأمني (أسرار، HTML، XML)", _t_hardening, False)]
     passed, failed = 0, []
     for name, fn, needs_tmp in checks:
@@ -6577,6 +7426,18 @@ def run_live_checks(cfg, http) -> list:
     add("ok" if ch else "warn", "DefiLlama مستقرات الشبكات", "" if ch else "لا رد")
     cm = M.commits("ethereum/go-ethereum")
     add("ok" if cm else "warn", "GitHub (نشاط المطورين)", "" if cm else "لا رد أو 202 (يُعاد لاحقاً؛ يلزم GH_TOKEN لحد أعلى)")
+    add("ok" if len(LABELS["cex"]) > 100 else "warn", "labels.json (عناوين المنصات/صناع السوق/الراوترات)",
+        f"{len(LABELS['cex'])} منصة · {len(LABELS['mm'])} صانع سوق · {len(LABELS['router'])} راوتر" if LABELS["cex"]
+        else "الملف غير موجود: ارفع labels.json مع radar.py وإلا تُرى 4 عناوين منصات فقط")
+    hl = HLWhales(http, cfg, {})
+    hl.leaderboard(time.time())
+    add("ok" if hl.st["lb"] else "warn", "Hyperliquid: لوحة المتصدرين (حيتان المراكز)",
+        f"{len(hl.st['lb'])} متداولاً مؤهلاً" if hl.st["lb"] else "لا رد (قد يُحجب أو تغيّرت الصيغة): تُتجاهل هذه الميزة بلا ضرر")
+    for name, fn in (("OKX: الفائدة المفتوحة", M._okx_oi), ("Gate: عقود آجلة (تمويل/OI)", M._gate_futures)):
+        r = fn()
+        add("ok" if r else "warn", name, f"{len(r)} عقد" if r else "لا رد (محجوب من خوادم GitHub؟): يُستغنى عنه")
+    oi = M.open_interest()
+    add("ok" if oi else "warn", "DefiLlama: الفائدة المفتوحة", f"${oi['t24'] / 1e9:.1f}B" if oi else "لا رد")
     return out
 
 
@@ -6632,7 +7493,7 @@ def make_services(cfg, http, dry_run: bool = False, notifier=None) -> Services:
                     llama=DefiLlama(http), dex=DexScreener(http),
                     ex=Exchanges(http, cfg.get("live.exchanges")) if cfg.get("live.enabled") else None,
                     xfer=Transfers(eth, Blockscout(http), RpcTransfers(http, {c: _clean_secret(os.environ.get(f"RPC_URL_{c.upper()}")) for c in RPC_URLS})), eth=eth, sol=sol, news=News(http), judge=judge,
-                    notifier=notifier, know=Knowledge.load(), macro=Macro(http, env.get("GH_TOKEN")),
+                    notifier=notifier, know=Knowledge.load(), macro=Macro(http, env.get("GH_TOKEN")), http=http,
                     db=RadarDB(":memory:" if dry_run else (_clean_secret(os.environ.get("RADAR_DB")) or str(cfg.get("db.path")))))
 
 
@@ -6643,6 +7504,13 @@ def capabilities(cfg, svc) -> list:
             ("مراجعة LLM", bool(svc.judge)), ("تيليجرام (إرسال حقيقي)", isinstance(svc.notifier, Telegram)),
             ("معرفة تاريخية", svc.know.ready),
             ("مصدر السوق", True if getattr(svc.cg, "bulk", False) else bool(env.get("COINGECKO_API_KEY")))]
+
+
+def should_skip_quiet(cfg, d: dict, now: float, event: str) -> bool:
+    """تشغيلة مجدولة هادئة: لا صفقات مفتوحة ولا قطاع ساخن ولا سيولة داخلة => نتخطاها حتى مرور quiet_interval_minutes."""
+    qm = float(cfg.get("run.quiet_interval_minutes", 0) or 0)
+    m = d["meta"]
+    return bool(qm > 0 and event == "schedule" and m.get("quiet") and not d["open"] and now - m.get("last_full", 0) < qm * 60)
 
 
 def cmd_run(args) -> int:
@@ -6659,6 +7527,11 @@ def cmd_run(args) -> int:
     svc = make_services(cfg, http, dry_run=args.dry_run)
     log.info("القدرات: %s", " | ".join(f"{n} {'✓' if ok else '✗'}" for n, ok in capabilities(cfg, svc)))
     state = State(args.state)
+    if not args.dry_run and should_skip_quiet(cfg, state.data, time.time(), os.environ.get("GITHUB_EVENT_NAME", "")):
+        log.info("سوق هادئ: تخطّي هذه التشغيلة (التالية بعد %s دقيقة من آخر تشغيلة كاملة)", cfg.get("run.quiet_interval_minutes"))
+        if svc.db:
+            svc.db.close()
+        return 0
     if args.dry_run:
         state.save = lambda: None  # التجريب لا يلوّث الحالة (كان يستهلك فترات الانتظار ويُسكت الرسائل الحقيقية)
         log.info("وضع تجريبي: لن تُرسل رسائل ولن تُحفظ الحالة")
