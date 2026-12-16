@@ -22,6 +22,8 @@ chainflow:                      # محرك تدفق الشبكات + السيو�
   max_groups: 3
 
 quality:                        # جودة السيولة والتلاعب والتعديلات
+  ls_top: 4                    # مرشحون تُجلب لهم نسبة Long/Short (OKX)
+  klines_top: 8                # عدد المرشحين الذين تُجلب شموعهم لحساب VWAP وCVD
   min_quality: 35               # أقل جودة سيولة قبل الخصم
   warn_manip: 35                # خطر تلاعب يستوجب خصماً
   block_manip: 65               # خطر تلاعب يستوجب الحجب
@@ -48,6 +50,24 @@ dev_repos:
   polkadot: ["paritytech/polkadot-sdk"]
   cosmos: ["cosmos/cosmos-sdk"]
   mantle: ["mantlenetworkio/mantle-v2"]
+
+# فتح التوكنات (Unlocks): لا يوجد مصدر مجاني مضمون. أضف قائمتك هنا أو ضع رابط JSON في سر UNLOCKS_URL.
+# مثال:  - {symbol: ARB, date: "2026-11-16", pct: 2.1}   # pct = نسبة الفتح من القيمة المتداولة %
+unlocks: []
+unlock:
+  days: 7                       # نافذة الفحص الأمامية
+  block_pct: 1.0                # حجب العملة إن كان الفتح ≥ هذه النسبة
+  warn_pct: 0.4                 # خصم نقاط إن كان الفتح ≥ هذه النسبة
+
+hl:                             # حيتان Hyperliquid: تتبّع مراكز أعلى المتداولين ربحاً (مجاني)
+  enabled: true
+  top_n: 60                     # عدد المتداولين المتتبَّعين (الأعلى ربح 30 يوماً)
+  min_account: 200000           # أدنى قيمة حساب (USD)
+  min_pnl: 50000                # أدنى ربح شهري (USD)
+  poll_per_run: 20              # محافظ تُحدَّث لكل تشغيلة
+  min_position: 100000          # أدنى حجم مركز يُعتدّ به (USD)
+  min_long: 3                   # عدد المتداولين المطلوب لإشارة «اشترِ مع الحيتان»
+  min_net: 500000               # أدنى صافي مراكز (USD)
 
 quant:                          # المحرك الكمي: تعلّم ذاتي من كل ملاحظة وصفقة (مخزّنة في SQLite)
   shadow_top: 12                # أفضل N مرشحاً تُسجَّل كل تشغيلة كـ«ملاحظات ظل» لتتعلم مما لم يُفتح
@@ -100,6 +120,7 @@ rotation:                       # توقع انتقال السيولة داخل 
     - [oracle, defi]
 
 run:
+  quiet_interval_minutes: 20   # سوق هادئ: التشغيلات المجدولة تُخفَّف إلى مرة كل N دقيقة (0 = تعطيل)
   max_watch: 2   # أقصى عناصر المراقبة في التقرير
   watch_floor: 18   # أدنى درجة لقائمة المراقبة في التقرير (لا تُفتح)
   max_flex_per_run: 2   # أقصى صفقات الفئة B في التشغيلة
@@ -215,13 +236,13 @@ whales:                         # تتبع الحيتان (EVM عبر Etherscan/
     - {label: "DWF Labs (مشتريات معلنة)", chain: ethereum, address: "0xF0984860f1F31a784c0FF0bb4d1322e377f97631", weight: 1.0}
     - {label: "DWF Labs (مشتريات معلنة)", chain: base,     address: "0xF0984860f1F31a784c0FF0bb4d1322e377f97631", weight: 1.0}
     - {label: "DWF Labs (مشتريات معلنة)", chain: solana,   address: "HwDkuDCUipJHHKodBBCjffFvrjhmd4iVVh7fq25fShvt", weight: 1.0}
-    - {label: "DWF Labs", chain: ethereum, address: "0xD4B69e8D62C880E9DD55d419d5E07435C3538342", weight: 0.7}
-    - {label: "DWF Labs", chain: ethereum, address: "0xddAcAd3B1edee8E2F5b2e84f658202534fcb0374", weight: 0.7}
+    - {label: "DWF Labs", chain: ethereum, address: "0xD4B69e8D62C880E9DD55d419d5E07435C3538342", role: mm, weight: 0.7}
+    - {label: "DWF Labs", chain: ethereum, address: "0xddAcAd3B1edee8E2F5b2e84f658202534fcb0374", role: mm, weight: 0.7}
     - {label: "a16z",                   chain: ethereum, address: "0x05E793cE0C6027323Ac150F6d45C2344d28B6019", weight: 0.9}
     - {label: "a16z (منسوب، غير مؤكد)", chain: ethereum, address: "0xb5E4d21240e9356caFc3a1261d10383f62DFc24e", weight: 0.7}
-    - {label: "Wintermute",   chain: ethereum, address: "0xDBF5E9c5206d0dB70a90108bf936DA60221dC080", weight: 0.5}
-    - {label: "Wintermute 2", chain: ethereum, address: "0x000002Cba8DfB0a86A47a415592835E17fac080a", weight: 0.4}
-    - {label: "Jump Trading", chain: ethereum, address: "0xf584F8728B874a6a5c7A8d4d387C9aae9172D621", weight: 0.6}
+    - {label: "Wintermute",   chain: ethereum, address: "0xDBF5E9c5206d0dB70a90108bf936DA60221dC080", role: mm, weight: 0.5}
+    - {label: "Wintermute 2", chain: ethereum, address: "0x000002Cba8DfB0a86A47a415592835E17fac080a", role: mm, weight: 0.4}
+    - {label: "Jump Trading", chain: ethereum, address: "0xf584F8728B874a6a5c7A8d4d387C9aae9172D621", role: mm, weight: 0.6}
 
 discovery:                      # اكتشاف المحافظ الذكية تلقائياً من أوائل مشتري العملات الرابحة (إيثريوم + مفتاح Etherscan)
   enabled: true
