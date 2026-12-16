@@ -15,12 +15,11 @@ on:
           - dry_run          # تجريبية: لا ترسل ولا تحفظ شيئاً
           - selftest         # التحقق الذاتي من الكود + فحص المزوّدين
           - test_telegram    # رسائل اختبار بشكل التنبيهات
-          - quant            # تقرير المحرك الكمي: ما تعلّمه الرادار من ملاحظاته وصفقاته (يُرسل لتيليجرام)
-          - export_db        # تنزيل قاعدة SQL (radar.db) كملف من تبويب Artifacts أسفل صفحة التشغيلة
+          - quant            # تقرير المحرك الكمي (يُرسل لتيليجرام)
+          - export_db        # تنزيل قاعدة SQL (radar.db) من قسم Artifacts أسفل صفحة التشغيلة
 
 permissions:
-  contents: read
-  actions: write
+  contents: write               # لحفظ الحالة في فرع state (لا تضيع أبداً كما كان يحدث مع الكاش)
 
 concurrency:
   group: liquidity-radar
@@ -31,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
-      # الاسم الأول هو المعتمد؛ البدائل تلتقط الخطأ الشائع (إضافة السر كـ Variable أو بأسماء مشابهة)
+      # الاسم الأول هو المعتمد؛ البدائل تلتقط الخطأ الشائع (إضافة السر كـ Variable)
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN || vars.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID || vars.TELEGRAM_CHAT_ID }}
       COINGECKO_API_KEY: ${{ secrets.COINGECKO_API_KEY || vars.COINGECKO_API_KEY }}
@@ -42,7 +41,8 @@ jobs:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       RPC_URL_BASE: ${{ secrets.RPC_URL_BASE || vars.RPC_URL_BASE }}     # اختياري: عقدة Base خاصة مجانية (Alchemy/dRPC)
       RPC_URL_BSC: ${{ secrets.RPC_URL_BSC || vars.RPC_URL_BSC }}
-      GH_TOKEN: ${{ github.token }}   # نشاط المطورين من GitHub (تلقائي، لا تضفه كسر)
+      UNLOCKS_URL: ${{ secrets.UNLOCKS_URL || vars.UNLOCKS_URL }}         # اختياري: رابط JSON لقائمة فتح التوكنات
+      GH_TOKEN: ${{ github.token }}   # نشاط المطورين + حفظ الحالة (تلقائي، لا تضفه كسر)
     steps:
       - uses: actions/checkout@v4
 
@@ -53,13 +53,27 @@ jobs:
 
       - run: pip install -r requirements.txt
 
-      - name: Restore state
-        uses: actions/cache/restore@v4
-        with:
-          path: .radar_state
-          key: radar-state-${{ github.run_id }}
-          restore-keys: |
-            radar-state-
+      - name: Syntax check (Python 3.11)
+        run: python -m py_compile radar.py
+
+      # الحالة (الصفقات المفتوحة + النموذج المتعلَّم + قاعدة SQL) في فرع state: لا تحذفها GitHub ولا تضيع بعد 7 أيام
+      - name: Restore state (branch)
+        id: restore
+        run: |
+          mkdir -p .radar_state
+          if git ls-remote --exit-code --heads origin state >/dev/null 2>&1; then
+            if git fetch --depth=1 origin state && git --work-tree=.radar_state checkout FETCH_HEAD -- . ; then
+              for f in state.json radar.db; do [ -f ".radar_state/$f.gz" ] && gunzip -f ".radar_state/$f.gz"; done
+              echo "status=restored" >> "$GITHUB_OUTPUT"
+            else
+              echo "status=failed" >> "$GITHUB_OUTPUT"
+              echo "::warning::تعذّر جلب فرع state؛ لن تُحفظ الحالة في هذه التشغيلة حتى لا تُمسح"
+            fi
+          else
+            echo "status=new" >> "$GITHUB_OUTPUT"
+          fi
+          cat .radar_state/state.json .radar_state/radar.db 2>/dev/null | sha256sum > "$RUNNER_TEMP/state.sha" || true
+          ls -la .radar_state || true
 
       - name: Doctor (الفحص الشامل)
         if: ${{ inputs.mode == 'doctor' }}
@@ -90,18 +104,20 @@ jobs:
         if: ${{ github.event_name == 'schedule' || inputs.mode == 'run' || inputs.mode == 'dry_run' }}
         run: python radar.py run ${{ inputs.mode == 'dry_run' && '--dry-run' || '' }}
 
-      - name: Save state
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.mode == 'run') }}
-        uses: actions/cache/save@v4
-        with:
-          path: .radar_state
-          key: radar-state-${{ github.run_id }}
-
-      - name: Prune old state caches
-        if: ${{ always() && (github.event_name == 'schedule' || inputs.mode == 'run') }}
-        continue-on-error: true
-        env:
-          GH_REPO: ${{ github.repository }}
+      - name: Save state (branch)
+        if: ${{ always() && (github.event_name == 'schedule' || inputs.mode == 'run') && steps.restore.outputs.status != 'failed' }}
         run: |
-          gh cache list --key radar-state- --sort created_at --order desc --limit 100 --json id --jq '.[8:] | .[].id' \
-            | xargs -r -n1 gh cache delete
+          [ -f .radar_state/state.json ] || { echo "لا حالة للحفظ"; exit 0; }
+          after="$(cat .radar_state/state.json .radar_state/radar.db 2>/dev/null | sha256sum)"
+          if [ "$after" = "$(cat "$RUNNER_TEMP/state.sha" 2>/dev/null)" ]; then echo "الحالة لم تتغير"; exit 0; fi
+          tmp="$(mktemp -d)"
+          gzip -c .radar_state/state.json > "$tmp/state.json.gz"
+          [ -f .radar_state/radar.db ] && gzip -c .radar_state/radar.db > "$tmp/radar.db.gz"
+          cd "$tmp"
+          git init -q -b state
+          git config user.name "radar-bot"
+          git config user.email "radar-bot@users.noreply.github.com"
+          git add -A
+          git commit -qm "state $(date -u +%FT%TZ)"
+          git push -q -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" state
+          echo "حُفظت الحالة في فرع state"
