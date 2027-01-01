@@ -1771,8 +1771,9 @@ KIND_LABEL = {
     "sector": "🔁 تدوير قطاعي",
     "chainsector": "🏗 تدفق فئة داخل شبكة",
     "rotation": "🔭 انتقال سيولة متوقع",
+    "hl": "🐋 حيتان Hyperliquid",
 }
-KIND_ORDER = ["whale", "bridge", "waterfall", "chainsector", "rotation", "sector"]
+KIND_ORDER = ["whale", "hl", "bridge", "waterfall", "chainsector", "rotation", "sector"]
 NUM = ["①", "②", "③", "④", "⑤"]
 LINE = "━━━━━━━━━━━━━━━━━━"
 
@@ -1993,6 +1994,38 @@ def format_signal_compact(cand, score: float, plan: dict, tz: str, extra: Option
         foot += f" · <a href=\"{e(link, quote=True)}\">Chart</a>"
     tail = "\n".join(["", foot, "<i>⚠️ ليست نصيحة مالية — التزم بالوقف</i>"])
     return safe_join(L, 3900 - len(tail) - 2) + "\n" + tail
+
+
+def _cut_words(t, n: int) -> str:
+    """يقصّ عند حدود الكلمات حتى لا تنقطع الكلمة في منتصفها."""
+    t = str(t)
+    if len(t) <= n:
+        return t
+    return (t[:n].rsplit(" ", 1)[0] or t[:n]).rstrip(" —-·:(") + "…"
+
+
+def format_signal_simple(cand, score: float, plan: dict, tz: str, extra: Optional[dict] = None) -> str:
+    """رسالة صفقة بسيطة وواضحة: الدخول، الأهداف، الوقف، السبب."""
+    extra = extra or {}
+    c, e = cand.coin, html.escape
+    tier = extra.get("tier", "A")
+    lo, hi = plan.get("entry", (c.price, c.price))
+    tag = "STRONG · قوية" if tier == "A" else "EARLY · دخول مبكر"
+    reasons = [_cut_words(t, 90) for _, t in sorted(cand.reasons, key=lambda r: r[0])[:2]]
+    L = [f"{'🟢' if tier == 'A' else '🟡'} <b>شراء #{e(c.symbol)}</b> · {e(c.name[:22])}  <i>{tag}</i>", LINE_S,
+         f"📍 <b>الدخول</b>  <code>${fmt_price(lo)}</code> – <code>${fmt_price(hi)}</code>",
+         "🎯 <b>الأهداف</b>  " + " · ".join(f"T{t['k']} <code>${fmt_price(t['price'])}</code> (+{t['pct']:.0f}%)" for t in plan["targets"][:3]),
+         f"🛑 <b>الوقف</b>  <code>${fmt_price(plan['stop'])}</code> (−{plan['stop_pct']:.1f}%)"]
+    if plan.get("entry_note"):
+        L.append("⏳ " + plan["entry_note"])
+    if reasons:
+        L.append("💬 <b>السبب</b>")
+        L += [f"• {e(x)}" for x in reasons]
+    foot = "⚖️ " + " · ".join(f"1:{r:.1f}" for r in plan["rr"][:3])
+    if extra.get("risk"):
+        foot += f" · 💼 مخاطرة {extra['risk']}%" + (" (نصف حجم)" if tier == "B" else "")
+    L += [foot, f"⏱ {now_label(tz)} · <i>ليست نصيحة مالية</i>"]
+    return safe_join(L, 3900)
 
 
 def format_mint(d1: float, rows: list, glob: dict, tz: str) -> str:
@@ -3479,6 +3512,9 @@ CREATE TABLE IF NOT EXISTS rotations(id INTEGER PRIMARY KEY, ts REAL, src TEXT, 
     origin TEXT, heat0 REAL, heat_after REAL, checked INT);
 CREATE TABLE IF NOT EXISTS lessons(dim TEXT, key TEXT, n REAL, wins REAL, exp_r REAL, adj REAL, ts REAL,
     PRIMARY KEY(dim, key));
+CREATE TABLE IF NOT EXISTS hl_snapshots(run_id INT, ts REAL, coin TEXT, w_longs INT, w_shorts INT, w_net REAL,
+    l_longs INT, l_shorts INT, l_net REAL);
+CREATE INDEX IF NOT EXISTS ix_hls ON hl_snapshots(coin, ts);
 """
 
 
@@ -3790,8 +3826,8 @@ def estimate_cg_usage(cfg, live_ok: bool) -> dict:
 
 
 class HLWhales:
-    """حيتان Hyperliquid (مجاني بلا مفتاح): أعلى المتداولين ربحاً (لوحة المتصدرين) ومراكزهم المفتوحة.
-    ≥3 منهم Long على عملة = «اشترِ مع الحيتان»، وإغلاقهم/تخفيضهم = «اخرج معهم»."""
+    """حيتان Hyperliquid (مجاني بلا مفتاح): محافظ **رابحة** (أعلى ربح 30 يوماً) و**خاسرة** (أكبر خسارة) ومراكزهما المفتوحة.
+    الرابحون Long جماعياً = «اشترِ معهم» (بشرط سيولة داخلة)، والخاسرون يميلون Long = حذر، وإغلاق الرابحين = «اخرج معهم»."""
 
     LB = "https://stats-data.hyperliquid.xyz/Mainnet/leaderboard"
     INFO = "https://api.hyperliquid.xyz/info"
@@ -3799,7 +3835,9 @@ class HLWhales:
     def __init__(self, http, cfg, state_data: dict):
         self.http = http
         self.c = cfg.get("hl")
-        self.st = state_data.setdefault("hl", {"lb": [], "lb_ts": 0, "pos": {}, "pos_ts": {}, "cursor": 0, "events": []})
+        self.st = state_data.setdefault("hl", {})
+        for k, v in {"lb": [], "lbl": [], "lb_ts": 0, "pos": {}, "pos_ts": {}, "cursor": 0, "events": []}.items():
+            self.st.setdefault(k, v)
         self.errors = 0
 
     def positions(self, addr: str) -> Optional[dict]:
@@ -3823,7 +3861,7 @@ class HLWhales:
             return
         d = self.http.get_json(self.LB, quiet=True, retries=1)
         rows = d.get("leaderboardRows") if isinstance(d, dict) else (d if isinstance(d, list) else None)
-        lst = []
+        win, lose = [], []
         for r in rows or []:
             try:
                 addr = str(r["ethAddress"]).lower()
@@ -3832,21 +3870,31 @@ class HLWhales:
                 acct = to_float(r.get("accountValue")) or 0.0
             except (KeyError, TypeError, ValueError):
                 continue
-            if EVM_ADDR.match(addr) and acct >= float(self.c["min_account"]) and pnl >= float(self.c["min_pnl"]):
-                lst.append((pnl, addr))
-        lst.sort(reverse=True)
-        if lst:
-            st["lb"], st["lb_ts"] = [a for _, a in lst[: int(self.c["top_n"])]], now
+            if not EVM_ADDR.match(addr) or acct < float(self.c["min_account"]):
+                continue
+            if pnl >= float(self.c["min_pnl"]):
+                win.append((pnl, addr))
+            elif pnl <= -float(self.c["min_loss"]):
+                lose.append((pnl, addr))
+        win.sort(reverse=True)
+        lose.sort()
+        if win:
+            st["lb"] = [a for _, a in win[: int(self.c["top_n"])]]
+            st["lbl"] = [a for _, a in lose[: int(self.c["top_n_lose"])]]
+            st["lb_ts"] = now
+
+    def group(self, addr: str) -> str:
+        return "w" if addr in self.st["lb"] else "l"
 
     def refresh(self, now: float, time_left: float = 300.0) -> None:
         st = self.st
         self.leaderboard(now)
-        lb = st["lb"]
-        if not lb:
+        allw = st["lb"] + st["lbl"]
+        if not allw:
             return
-        k, cur = int(self.c["poll_per_run"]), st["cursor"] % len(lb)
-        batch = [lb[(cur + i) % len(lb)] for i in range(min(k, len(lb)))]
-        st["cursor"] = (cur + k) % len(lb)
+        k, cur = int(self.c["poll_per_run"]), st["cursor"] % len(allw)
+        batch = [allw[(cur + i) % len(allw)] for i in range(min(k, len(allw)))]
+        st["cursor"] = (cur + k) % len(allw)
         minpos, t0 = float(self.c["min_position"]), time.time()
         for addr in batch:
             if time.time() - t0 > min(60.0, time_left):
@@ -3855,39 +3903,175 @@ class HLWhales:
             if pos is None:
                 self.errors += 1
                 continue
-            prev = st["pos"].get(addr, {})
+            prev, grp = st["pos"].get(addr, {}), self.group(addr)
             for coin, usd in pos.items():
                 p0 = prev.get(coin, 0.0)
                 if abs(usd) >= minpos and (p0 == 0 or abs(usd) >= abs(p0) * 1.3) and (p0 == 0 or (usd > 0) == (p0 > 0)):
-                    st["events"].append([now, coin, 1 if usd > 0 else -1, usd, "open", addr])
+                    st["events"].append([now, coin, 1 if usd > 0 else -1, usd, "open", addr, grp])
             for coin, p0 in prev.items():
                 if abs(p0) >= minpos and (coin not in pos or abs(pos[coin]) <= abs(p0) * 0.5):
-                    st["events"].append([now, coin, 1 if p0 > 0 else -1, p0, "close", addr])
+                    st["events"].append([now, coin, 1 if p0 > 0 else -1, p0, "close", addr, grp])
             st["pos"][addr] = pos
             st["pos_ts"][addr] = now
-        st["events"] = [e for e in st["events"] if now - e[0] <= 86400][-400:]
-        for a in [a for a in st["pos"] if a not in lb]:
+        st["events"] = [e for e in st["events"] if now - e[0] <= 86400][-600:]
+        keep = set(allw)
+        for a in [a for a in st["pos"] if a not in keep]:
             st["pos"].pop(a, None)
             st["pos_ts"].pop(a, None)
 
-    def signal(self, symbol: str, now: float) -> Optional[dict]:
-        st, names = self.st, {symbol.upper(), "K" + symbol.upper()}
-        longs = shorts = 0
-        net = 0.0
+    def _agg(self, now: float) -> dict:
+        """تجميع مراكز كل عملة: الرابحون (w) والخاسرون (l)."""
+        st, out = self.st, {}
         for addr, pos in st["pos"].items():
             if now - st["pos_ts"].get(addr, 0) > 3 * 3600:
                 continue
-            v = next((pos[n] for n in names if n in pos), None)
-            if v:
-                longs += 1 if v > 0 else 0
-                shorts += 1 if v < 0 else 0
-                net += v
-        ev = [e for e in st["events"] if e[1].upper() in names]
-        opens = {e[5] for e in ev if e[4] == "open" and e[2] == 1 and now - e[0] < 6 * 3600}
-        closes = {e[5] for e in ev if e[4] == "close" and e[2] == 1 and now - e[0] < 6 * 3600}
-        if not (longs or shorts or opens or closes):
+            g = self.group(addr)
+            for coin, v in pos.items():
+                name = coin[1:] if coin.startswith("K") and len(coin) > 3 else coin
+                a = out.setdefault(name, {"w_longs": 0, "w_shorts": 0, "w_net": 0.0, "l_longs": 0, "l_shorts": 0, "l_net": 0.0,
+                                          "opens": 0, "closes": 0})
+                a[f"{g}_longs"] += 1 if v > 0 else 0
+                a[f"{g}_shorts"] += 1 if v < 0 else 0
+                a[f"{g}_net"] += v
+        for e in st["events"]:
+            if now - e[0] >= 6 * 3600 or (len(e) > 6 and e[6] != "w") or e[2] != 1:
+                continue
+            name = e[1][1:] if e[1].startswith("K") and len(e[1]) > 3 else e[1]
+            if name in out:
+                out[name]["opens" if e[4] == "open" else "closes"] += 1
+        return out
+
+    def signal(self, symbol: str, now: float) -> Optional[dict]:
+        a = self._agg(now).get(symbol.upper().lstrip("K") if symbol.upper().startswith("K") and len(symbol) > 3 else symbol.upper())
+        if not a or not (a["w_longs"] or a["w_shorts"] or a["l_longs"] or a["l_shorts"] or a["opens"] or a["closes"]):
             return None
-        return {"longs": longs, "shorts": shorts, "net": net, "opens": len(opens), "closes": len(closes)}
+        return {"longs": a["w_longs"], "shorts": a["w_shorts"], "net": a["w_net"], "opens": a["opens"], "closes": a["closes"],
+                "l_longs": a["l_longs"], "l_shorts": a["l_shorts"], "l_net": a["l_net"]}
+
+    def ranking(self, now: float, top: int = 4) -> dict:
+        """ترتيب العملات: أين يميل الرابحون Long/Short، وأين يميل الخاسرون، وما فُتح حديثاً."""
+        agg = self._agg(now)
+        mk = lambda key, flt, rev: sorted(((k, v) for k, v in agg.items() if flt(v)), key=key, reverse=rev)[:top]  # noqa: E731
+        return {"long": mk(lambda kv: (kv[1]["w_longs"], kv[1]["w_net"]), lambda v: v["w_longs"] >= 2 and v["w_net"] > 0, True),
+                "short": mk(lambda kv: (kv[1]["w_shorts"], -kv[1]["w_net"]), lambda v: v["w_shorts"] >= 2 and v["w_net"] < 0, True),
+                "fresh": mk(lambda kv: kv[1]["opens"], lambda v: v["opens"] >= 1, True),
+                "losers_long": mk(lambda kv: kv[1]["l_net"], lambda v: v["l_longs"] >= 2 and v["l_net"] > 0, True),
+                "losers_short": mk(lambda kv: -kv[1]["l_net"], lambda v: v["l_shorts"] >= 2 and v["l_net"] < 0, True)}, agg
+
+
+def flow_index(heat: float, att: Optional[float], breadth: Optional[float]) -> float:
+    """مؤشر تدفق السيولة للقطاع: الحرارة + تسارع الانتباه + اتساع الصعود (يُقارن بين الفحوصات المتتالية)."""
+    a = (att - 1.0) if att is not None else 0.0
+    return float(heat) + 4.0 * max(-1.0, min(3.0, a)) + 3.0 * ((breadth if breadth is not None else 0.5) - 0.5)
+
+
+def _streaks(vals: list, eps: float) -> tuple:
+    """عدد الارتفاعات أو الانخفاضات المتتالية في ذيل السلسلة: (up, down)."""
+    up = down = 0
+    for i in range(len(vals) - 1, 0, -1):
+        d = vals[i] - vals[i - 1]
+        if d > eps and down == 0:
+            up += 1
+        elif d < -eps and up == 0:
+            down += 1
+        else:
+            break
+    return up, down
+
+
+def _value_at(hist: list, now: float, hours: float) -> Optional[float]:
+    """قيمة أقرب لقطة قبل ~hours ساعة (بتسامح 45% من المدة، لا أقل من 20 دقيقة)."""
+    target, tol = now - hours * 3600, max(1200.0, hours * 3600 * 0.45)
+    best = min(hist, key=lambda h: abs(h[0] - target), default=None)
+    return best[1] if best and abs(best[0] - target) <= tol else None
+
+
+class Trends:
+    """يقارن الفحص الحالي بالفحوص السابقة المخزّنة في SQL: من يرتفع باستمرار؟ من يخرج منه المال؟"""
+
+    def __init__(self, db, cfg):
+        self.db, self.keep = db, int(cfg.get("report.history_scans"))
+        self.sec: dict = {}
+        self.chain: dict = {}
+
+    def load(self, now: float) -> None:
+        cut = now - 8 * 3600
+        for r in self.db.q("SELECT sector, ts, heat, breadth, att FROM sector_scans WHERE ts >= ? ORDER BY ts", (cut,)):
+            self.sec.setdefault(r["sector"], []).append((r["ts"], flow_index(r["heat"] or 0.0, r["att"], r["breadth"])))
+        for r in self.db.q("SELECT chain, ts, score FROM chain_scans WHERE ts >= ? ORDER BY ts", (cut,)):
+            if r["score"] is not None:
+                self.chain.setdefault(r["chain"], []).append((r["ts"], float(r["score"])))
+
+    @staticmethod
+    def _trend(hist: list, now_val: float, now: float, eps: float) -> dict:
+        hist = hist[-60:]
+        vals = [v for _, v in hist] + [now_val]
+        up, down = _streaks(vals, eps)
+        h1, h3 = _value_at(hist, now, 1.0), _value_at(hist, now, 3.0)
+        return {"n": len(vals), "d1": (now_val - vals[-2]) if len(vals) >= 2 else None,
+                "d1h": (now_val - h1) if h1 is not None else None, "d3h": (now_val - h3) if h3 is not None else None,
+                "up": up, "down": down}
+
+    def sector(self, key: str, now_val: float, now: float) -> dict:
+        return self._trend(self.sec.get(key, []), now_val, now, 0.2)
+
+    def chain_trend(self, key: str, now_val: float, now: float) -> dict:
+        return self._trend(self.chain.get(key, []), now_val, now, 0.5)
+
+
+STATUS_ICON = {"INFLOW": "🟢", "NEW_IN": "🔵", "FLAT": "⚪", "NEW_OUT": "🟠", "OUTFLOW": "🔴", "NEW_DATA": "⚪"}
+STATUS_AR = {"INFLOW": "سيولة داخلة باستمرار", "NEW_IN": "دخول سيولة جديد", "FLAT": "مستقر", "NEW_OUT": "بدأ الخروج",
+             "OUTFLOW": "سيولة خارجة باستمرار", "NEW_DATA": "جارٍ جمع التاريخ"}
+STAGE_W = {"leaders": 0.8, "broadening": 1.0, "running": 0.6, "quiet": 0.4, "late": 0.2, "cooling": 0.0}
+
+
+def flow_status(t: dict, strong: float) -> str:
+    """حالة التدفق من الاتجاه المقارن بين الفحوص: داخلة باستمرار / دخول جديد / مستقر / بدأ الخروج / خارجة باستمرار."""
+    if t["n"] < 3:
+        return "NEW_DATA"
+    ref = t["d1h"] if t["d1h"] is not None else (t["d1"] or 0.0)
+    if t["up"] >= 3 and ref > 0:
+        return "INFLOW"
+    if t["down"] >= 3 and ref < 0:
+        return "OUTFLOW"
+    if ref >= strong and t["up"] >= 1:
+        return "NEW_IN"
+    if ref <= -strong and t["down"] >= 1:
+        return "NEW_OUT"
+    return "FLAT"
+
+
+def rank_sectors(stats: dict, trends: Trends, forecast: dict, now: float) -> list:
+    """ترتيب القطاعات حسب الأقرب للصعود: زخم التدفق + استمراره + مرحلة الموجة + توقع الانتقال + تسارع الانتباه."""
+    rows = []
+    for key, st in stats.items():
+        fi = flow_index(st["heat"], st.get("att_ratio"), st["breadth"])
+        t = trends.sector(key, fi, now)
+        ref = t["d1h"] if t["d1h"] is not None else (t["d1"] or 0.0)
+        mom = max(-1.0, min(1.0, ref / 3.0))
+        persist = max(-1.0, min(1.0, (t["up"] - t["down"]) / 4.0))
+        att = clip(((st.get("att_ratio") or 1.0) - 1.0) / 2.0)
+        fc = float(forecast.get(key, 0.0))
+        score = 100.0 * (0.30 * (mom + 1) / 2 + 0.20 * (persist + 1) / 2 + 0.20 * STAGE_W.get(st.get("stage"), 0.4) + 0.20 * fc + 0.10 * att)
+        rows.append({"key": key, "label": st["label"].split("·")[0].strip(), "score": score, "status": flow_status(t, 1.0),
+                     "heat": st["heat"], "stage": st.get("stage"), "t": t, "fc": fc, "fi": fi})
+    rows.sort(key=lambda r: -r["score"])
+    return rows
+
+
+def rank_chains(chainflow: dict, trends: Trends, deploy: list, now: float) -> list:
+    shares = {str(d["chain"]).lower(): (d.get("of_global") if d.get("of_global") is not None else d["share"]) for d in deploy or []}
+    rows = []
+    for key, v in chainflow.items():
+        t = trends.chain_trend(key, v["score"], now)
+        ref = t["d1h"] if t["d1h"] is not None else (t["d1"] or 0.0)
+        mom = max(-1.0, min(1.0, ref / 5.0))
+        persist = max(-1.0, min(1.0, (t["up"] - t["down"]) / 4.0))
+        sh = shares.get(str(v["label"]).lower(), 0.0)
+        score = 100.0 * (0.50 * v["score"] / 100.0 + 0.25 * (mom + 1) / 2 + 0.15 * (persist + 1) / 2 + 0.10 * clip(sh * 2.0))
+        rows.append({"key": key, "label": v["label"], "score": score, "level": v["score"], "status": flow_status(t, 3.0), "t": t})
+    rows.sort(key=lambda r: -r["score"])
+    return rows
 
 
 class Services:
@@ -4033,6 +4217,7 @@ class Engine:
         self.protocols: dict = {}
         self.proto_rows: list = []
         self.ideas: list = []
+        self.rank: dict = {"sectors": [], "chains": []}
         self.unlocks_map: dict = {}
         self._kl_calls = 0
         self._ls_calls = 0
@@ -4205,6 +4390,11 @@ class Engine:
                   json.dumps({k: (round(v, 3) if v is not None else None) for k, v in c.features.items()}),
                   json.dumps(c.meta.get("evidence", []), ensure_ascii=False), 1 if c.coin.symbol in opened else 0,
                   c.coin.price, c.coin.price))
+        if self.hl:
+            rk, agg = self.hl.ranking(now, top=1)
+            top = sorted(agg.items(), key=lambda kv: -(kv[1]["w_longs"] + kv[1]["w_shorts"] + kv[1]["l_longs"] + kv[1]["l_shorts"]))[:15]
+            db.con.executemany("INSERT INTO hl_snapshots VALUES(?,?,?,?,?,?,?,?,?)",
+                               [(rid, now, k, v["w_longs"], v["w_shorts"], v["w_net"], v["l_longs"], v["l_shorts"], v["l_net"]) for k, v in top])
         db.commit()
 
     def _db_trade_open(self, pos: dict, c: Candidate) -> Optional[int]:
@@ -4783,6 +4973,9 @@ class Engine:
                 adj.append(("السيولة العالمية", m))
         c.features["accum"] = absorption_score(r, coin.ch1h, coin.ch24h) if r is not None else None
         self._klines_features(c, adj)
+        ri = self._rank_info(c.meta.get("sector_key"))
+        if ri and ri["status"] in ("INFLOW", "NEW_IN") and ri["score"] >= float(self.cfg.get("report.min_rank_score")):
+            adj.append(("قطاع في صدارة الترتيب", float(self.cfg.get("report.rank_adj"))))
         c.meta["evidence"] = self._evidence(c)
         if self.quant:
             adj += self.quant.adjust(c, g_state(self.glob), (self.stats.get(c.meta.get("sector_key") or "") or {}).get("stage"))
@@ -4869,14 +5062,79 @@ class Engine:
             return
         hc = self.cfg.get("hl")
         c.meta["hl"] = hl
-        if hl["longs"] >= int(hc["min_long"]) and hl["net"] >= float(hc["min_net"]):
+        ml, mn = int(hc["min_long"]), float(hc["min_net"])
+        if hl["longs"] >= ml and hl["net"] >= mn:
             c.features["whale"] = max(c.features.get("whale") or 0.0, clip(hl["net"] / 2_000_000.0))
             c.kinds.add("whale")
             c.reasons.append((0, f"🐋 Hyperliquid: {hl['longs']} من أفضل المتداولين ربحاً Long ({fmt_usd(hl['net'])})"
                                  + (f" · {hl['opens']} فتحوا حديثاً" if hl["opens"] else "")))
             adj.append(("حيتان Hyperliquid Long", 3.0))
-        elif hl["shorts"] >= int(hc["min_long"]) and hl["net"] <= -float(hc["min_net"]):
+        elif hl["shorts"] >= ml and hl["net"] <= -mn:
             adj.append(("حيتان Hyperliquid Short", -5.0))
+            c.meta["hl_avoid"] = True
+        if hl["l_net"] >= 3 * mn and hl["longs"] < ml:
+            adj.append(("الخاسرون يميلون Long (حذر)", -3.0))
+        elif hl["l_net"] <= -3 * mn and hl["shorts"] < ml:
+            adj.append(("الخاسرون Short: وقود صعود محتمل", 2.0))
+
+    LIQ_TAGS = {"قطاع ساخن", "شبكة قوية", "حجم مرتفع", "تجميع صامت", "ضغط شراء", "تدفق مستقرات", "قطاع متوقع صعوده",
+                "سيولة الشبكة داخلة", "انتقال متوقع"}
+
+    def _hl_gate(self, c: Candidate, ev: list) -> Optional[str]:
+        """ربط حيتان Hyperliquid بسيولة الأداة: صفقة مدفوعة بالحيتان تُفتح فقط إن كانت سيولة تدخل، وإلا نتجنّب."""
+        if c.meta.get("hl_avoid"):
+            return "حيتان Hyperliquid رابحة تميل Short"
+        if c.meta.get("hl_driven") and not any(t in self.LIQ_TAGS for t in ev):
+            return "حيتان Hyperliquid Long لكن بلا سيولة داخلة تؤكدها"
+        return None
+
+    def _hl_candidates(self, sector_data: dict, natives: dict) -> list:
+        """عملات يميل الرابحون Long عليها (أو فتحوا حديثاً): مرشحون للدخول المبكر إن أكدتهم سيولة الأداة."""
+        if not self.hl:
+            return []
+        hc, now = self.cfg.get("hl"), self.now_fn()
+        rk, agg = self.hl.ranking(now, top=8)
+        idx: dict = {}
+        for coins in list(sector_data.values()) + [list(natives.values()), list(self.byid.values())]:
+            for c in coins:
+                if c.symbol not in idx or c.mcap > idx[c.symbol].mcap:
+                    idx[c.symbol] = c
+        cap = float(self.cfg.get("gates.flex_max_24h"))
+        out = []
+        for sym, a in rk["long"] + [x for x in rk["fresh"] if x[0] not in {k for k, _ in rk["long"]}]:
+            coin = idx.get(sym)
+            if not coin or coin.ch24h is None or coin.ch24h > cap or (coin.ch1h is not None and coin.ch1h < -1.5):
+                continue
+            if not (a["w_longs"] >= int(hc["min_long"]) and (a["opens"] >= 1 or a["w_net"] >= float(hc["min_net"]))):
+                continue
+            cand = Candidate(coin=coin, kinds={"whale", "hl"}, sectors=["حيتان Hyperliquid"], src={"src": "cg", "id": coin.id})
+            cand.features = {"whale": clip(a["w_net"] / 2_000_000.0), "momo": clip(max(coin.ch1h or 0.0, 0.0) / 3.0)}
+            cand.reasons = [(0, f"🐋 Hyperliquid: {a['w_longs']} رابحين Long ({fmt_usd(a['w_net'])})"
+                                + (f" · {a['opens']} فتحوا حديثاً" if a["opens"] else ""))]
+            cand.meta = {"hl_driven": True, "daily_vol": None}
+            out.append(cand)
+        return out
+
+    def _hl_lines(self) -> list:
+        if not self.hl:
+            return []
+        rk, _ = self.hl.ranking(self.now_fn(), top=3)
+        if not any(rk.values()):
+            return []
+        e = html.escape
+        fmt = lambda lst, key: " · ".join(f"{e(k)} {v[key]}" for k, v in lst)  # noqa: E731
+        L = ["", "🐋 <b>حيتان Hyperliquid</b> <i>(المحافظ الرابحة)</i>"]
+        if rk["long"]:
+            L.append("▲ Long: " + fmt(rk["long"], "w_longs"))
+        if rk["short"]:
+            L.append("▼ Short: " + fmt(rk["short"], "w_shorts"))
+        if rk["fresh"]:
+            L.append("🆕 فتحوا حديثاً: " + fmt(rk["fresh"], "opens"))
+        if rk["losers_long"]:
+            L.append("🪦 الخاسرون يميلون Long: " + " · ".join(e(k) for k, _ in rk["losers_long"]) + " ← حذر")
+        if rk["losers_short"]:
+            L.append("🪦 الخاسرون Short: " + " · ".join(e(k) for k, _ in rk["losers_short"]) + " ← قد يصعد")
+        return L
 
     def _hl_exit(self, now: float) -> None:
         if not self.hl:
@@ -4960,6 +5218,7 @@ class Engine:
         self.stats = stats
         cands += self._stage("rotation", lambda: self._rotation(sector_data, stats, now), [])
         cands += self._stage("chainsector", lambda: self._chain_sector_cands(sector_data, natives), [])
+        cands += self._stage("hl_cands", lambda: self._hl_candidates(sector_data, natives), [])
 
         def waterfall():
             out = []
@@ -5035,6 +5294,8 @@ class Engine:
         self.summary["near_miss"] = [(round(s, 1), c.coin.symbol, sorted(c.kinds)) for s, c in scored[:6]]
         self.summary["threshold"] = round(threshold, 1)
 
+        self._stage("rank", lambda: self._compute_rank(now))
+        pending: list = []
         flex_floor = min(float(self.cfg.get("run.flex_score")), threshold - 8.0)
         need = int(self.cfg.get("run.flex_evidence"))
         quota = {"A": int(self.cfg.get("run.max_alerts_per_run")), "B": int(self.cfg.get("run.max_flex_per_run")),
@@ -5047,6 +5308,10 @@ class Engine:
             ev = self._evidence(c)
             c.meta["evidence"] = ev
             c.meta["tier"] = None
+            why = self._hl_gate(c, ev)
+            if why:
+                log.info("تجنّب %s: %s", c.coin.symbol, why)
+                continue
             gate = c.meta.get("gate", "strict")
             state = c.meta.get("state")
             if s >= threshold and gate == "strict":
@@ -5083,17 +5348,22 @@ class Engine:
                         continue
             idea = {"tier": tier, "score": s, "cand": c, "plan": plan, "extra": extra, "opened": False}
             if tier in ("A", "B"):
-                fmt = format_signal if str(self.cfg.get("run.message_style", "compact")) == "full" else format_signal_compact
-                if self._send(fmt(c, s, plan, self.cfg.get("run.timezone"), extra)):
-                    self._register(c, s, plan, now, tier)
-                    self.summary["signals"].append((round(s, 1), c.coin.symbol, tier))
-                    idea["opened"] = True
-                    opened[tier] += 1
-                else:
-                    continue
+                style = str(self.cfg.get("run.message_style", "simple"))
+                fmt = {"full": format_signal, "compact": format_signal_compact}.get(style, format_signal_simple)
+                # لا نرسل الآن: التقرير أولاً (ويذكر صفقات هذا الفحص) ثم رسالة لكل عملة
+                pending.append((idea, fmt(c, s, plan, self.cfg.get("run.timezone"), extra)))
+                opened[tier] += 1
             else:
                 opened["W"] += 1
             self.ideas.append(idea)
+        self.summary["planned"] = [i["cand"].coin.symbol for i, _ in pending]
+        self._stage("report", lambda: self._heartbeat(now, stats))
+        for idea, text in pending:
+            if self._send(text):  # فشل الإرسال = لا تُفتح الصفقة وتُعاد المحاولة في الفحص التالي
+                c, s, tier = idea["cand"], idea["score"], idea["tier"]
+                self._stage("register", lambda c=c, s=s, idea=idea, tier=tier: self._register(c, s, idea["plan"], now, tier))
+                self.summary["signals"].append((round(s, 1), c.coin.symbol, tier))
+                idea["opened"] = True
         self.summary["ideas"] = [(i["tier"], round(i["score"], 1), i["cand"].coin.symbol, i["opened"]) for i in self.ideas]
         if self.db:
             self._dbx(self._db_snapshot, now, scored)
@@ -5104,7 +5374,6 @@ class Engine:
         hot = any(x.get("hot") for x in stats.values())
         d["meta"]["last_full"] = now
         d["meta"]["quiet"] = bool(not d["open"] and not hot and (self.glob or {}).get("state") != "ENTERING")
-        self._heartbeat(now, stats)
         self._report_errors(now)
         self.summary["cg"] = {"fresh": len(self.fresh_keys), "tokens": round(d["cg"]["tokens"], 1),
                               "used_month": d["cg"]["used"], "budget": self.budget.monthly}
@@ -5225,6 +5494,13 @@ class Engine:
             ev.append("ضغط شراء")
         if (f.get("stable") or 0) >= 0.5:
             ev.append("تدفق مستقرات")
+        ri = self._rank_info(c.meta.get("sector_key"))
+        if ri and ri["status"] in ("INFLOW", "NEW_IN") and ri["score"] >= float(self.cfg.get("report.min_rank_score")):
+            ev.append("قطاع متوقع صعوده")
+        cn = norm_chain(c.meta.get("chain") or "")
+        cr = next((r for r in self.rank.get("chains", [])[:2] if norm_chain(self.cfg.ecosystems.get(r["key"], {}).get("chain", "")) == cn), None)
+        if cr and cr["status"] in ("INFLOW", "NEW_IN"):
+            ev.append("سيولة الشبكة داخلة")
         return ev
 
     def _identify_dex(self, coin: Coin) -> Optional[dict]:
@@ -5585,90 +5861,120 @@ class Engine:
         hrs = float(self.cfg.get("run.heartbeat_hours"))
         return hrs > 0 and bool(self.stats) and now - self.state.data["meta"].get("last_heartbeat", 0) >= hrs * 3600
 
+    def _compute_rank(self, now: float) -> None:
+        """يقارن الفحص الحالي بفحوص SQL السابقة ويرتّب القطاعات والشبكات حسب الأقرب للصعود."""
+        self.rank = {"sectors": [], "chains": []}
+        if not self.db or not self.stats:
+            return
+        tr = Trends(self.db, self.cfg)
+        tr.load(now)
+        fc = {r[1]: float(r[2]) for r in self.summary.get("rotation") or []}
+        self.rank["sectors"] = rank_sectors(self.stats, tr, fc, now)
+        self.rank["chains"] = rank_chains(self.chainflow, tr, self.deploy, now)
+
+    def _rank_info(self, key: Optional[str]) -> Optional[dict]:
+        return next((r for r in self.rank.get("sectors", []) if r["key"] == key), None) if key else None
+
     def _opinion(self) -> list:
-        """رأي الرادار المختصر: الاتجاه العام، أين تذهب السيولة، التالي المتوقع، تحذير المرحلة، والخلاصة."""
+        """رأيي: اتجاه السوق، الأرجح صعوداً أولاً، ما أتجنبه، وماذا يعني للصفقات."""
         e = html.escape
         g = self.glob or {}
         sc = g.get("score")
         if sc is None:
-            bias, face = "UNKNOWN", "⚪"
+            bias, face, txt = "UNKNOWN", "⚪", "غير واضح"
+        elif sc >= 62:
+            bias, face, txt = "RISK-ON", "🟢", "داعم للمخاطرة"
+        elif sc <= 42:
+            bias, face, txt = "RISK-OFF", "🔴", "حذر"
         else:
-            bias, face = (("RISK-ON", "🟢") if sc >= 62 else (("RISK-OFF", "🔴") if sc <= 42 else ("NEUTRAL", "🟡")))
-        L = [f"{face} <b>{bias}</b>" + (f"  {sc:.0f}/100" if sc is not None else "")]
+            bias, face, txt = "NEUTRAL", "🟡", "محايد"
+        secs = self.rank.get("sectors", [])
+        up = [r for r in secs if r["status"] in ("INFLOW", "NEW_IN")][:2] or [r for r in secs if r["score"] >= 55][:2]
+        out = [r for r in secs if r["status"] in ("OUTFLOW", "NEW_OUT")][:2]
+        L = []
+        if up:
+            L.append("• الأرجح صعوداً أولاً: " + " ثم ".join(f"<b>{e(r['label'])}</b>" for r in up))
+        else:
+            L.append("• لا قطاع واضح الصعود الآن")
+        if out:
+            L.append("• أتجنّب: " + " · ".join(e(r["label"]) for r in out))
+        ch = [r for r in self.rank.get("chains", []) if r["status"] in ("INFLOW", "NEW_IN")][:1]
+        if ch:
+            L.append(f"• الشبكة الأقوى: <b>{e(ch[0]['label'])}</b>")
+        L.append({"RISK-OFF": "• السوق حذر: صفقات صغيرة ومبكرة فقط، بلا مطاردة", "RISK-ON": "• بيئة داعمة: ركّز على القطاعات الداخلة",
+                  "NEUTRAL": "• بيئة محايدة: انتقائية وثقة بالدخول المبكر المؤكد"}.get(bias, "• البيانات قيد التجهيز"))
+        return [f"{face} <b>{txt}</b>" + (f"  ·  سيولة عالمية {sc:.0f}/100" if sc is not None else "")] + L
+
+    def _heartbeat(self, now: float, stats: dict) -> None:
+        """تقرير الفحص: وضع السوق ← أين تتجه السيولة ← ترتيب القطاعات والشبكات ← حيتان Hyperliquid ← رأيي."""
+        if not self._report_due(now):
+            return
+        e, meta = html.escape, self.state.data["meta"]
+        secs, chs = self.rank.get("sectors", []), self.rank.get("chains", [])
+        n_scans = max([r["t"]["n"] for r in secs] or [0])
+        wr, n = self.brain.win_rate()
+        L = [f"📡 <b>تقرير الرادار</b>  ·  {now_label(self.cfg.get('run.timezone'))}", LINE_S]
+        L += self._opinion()[:1]
         heads = []
         if self.deploy:
             d0 = self.deploy[0]
-            pct = d0.get("of_global") if d0.get("of_global") is not None else d0["share"]
-            heads.append(f"{e(str(d0['chain']))} (دولار جديد {pct * 100:.0f}%)")
-        if self.chainflow:
-            tc = max(self.chainflow.values(), key=lambda x: x["score"])
-            if not heads or tc["label"] not in heads[0]:
-                heads.append(f"{e(tc['label'])} ({tc['score']:.0f})")
-        cs = [r for r in self.chsec if r["score"] is not None and r["score"] >= 60][:1]
-        if cs:
-            heads.append(f"{e(cs[0]['chain'])}·{e(cs[0]['cat'])} TVL {cs[0]['g7']:+.0f}%")
-        L.append("💧 السيولة → " + (" · ".join(heads) if heads else "لا اتجاه واضح"))
-        rot = self.summary.get("rotation") or []
-        if rot:
-            lab = self.stats.get(rot[0][1], {}).get("label", rot[0][1]).split("·")[0].strip()
-            L.append(f"🔭 التالي: <b>{e(lab)}</b> (ثقة {rot[0][2] * 100:.0f}%)")
-        hot = sorted((x for x in self.stats.values() if x["heat"] > 0), key=lambda x: -x["heat"])[:1]
-        if hot and hot[0].get("stage") in ("cooling", "late"):
-            L.append(f"⚠️ {e(hot[0]['label'].split('·')[0].strip())} في {'تبريد' if hot[0]['stage'] == 'cooling' else 'آخر الموجة'}: لا تطارد")
-        L.append({"RISK-OFF": "💡 صفقات صغيرة ومبكرة فقط", "RISK-ON": "💡 بيئة داعمة: الأفضلية للقطاع الأسخن ولمتأخراته"}.get(bias, "💡 انتقائية: ركّز على القطاعات في مرحلة اتساع"))
-        return L
-
-    def _idea_lines(self, n: int, idea: dict) -> list:
-        e, c, p = html.escape, idea["cand"], idea["plan"]
-        tag = {"A": "🟢 STRONG", "B": "🟡 EARLY", "W": "👀 WATCH"}[idea["tier"]]
-        lo, hi = p.get("entry", (c.coin.price, c.coin.price))
-        head = f"{NUM[n]} {tag} <b>#{e(c.coin.symbol)}</b>" + (" ✅" if idea["opened"] else "")
-        if idea["tier"] == "W":
-            head += f"  ⏳ فوق <code>${fmt_price(c.coin.price * 1.008)}</code>"
-        else:
-            head += f"  📍 <code>${fmt_price(lo)}</code>–<code>{fmt_price(hi)}</code>"
-        pcts = "/".join("%.0f" % t["pct"] for t in p["targets"][:3])
-        prices = " · ".join("<code>$%s</code>" % fmt_price(t["price"]) for t in p["targets"][:3])
-        return [head, f"   🎯 {prices}  <i>(+{pcts}%)</i>",
-                f"   🛑 <code>${fmt_price(p['stop'])}</code> <b>−{p['stop_pct']:.1f}%</b>"]
-
-    def _heartbeat(self, now: float, stats: dict) -> None:
-        """التقرير الدوري المختصر: ① القطاعات ② الرأي ③ الصفقات ④ مفتوحة ونتائج."""
-        if not self._report_due(now):
-            return
-        e = html.escape
-        meta = self.state.data["meta"]
-        wr, n = self.brain.win_rate()
-        short = lambda x: e(x["label"].split("·")[0].strip())  # noqa: E731
-        ranked = sorted(stats.values(), key=lambda x: x["heat"], reverse=True)
-        L = [f"📡 <b>RADAR · تقرير الرادار</b>   <i>{now_label(self.cfg.get('run.timezone'))}</i>", LINE_S,
-             f"🔎 <b>فُحص {len(stats)}/{len(self.cfg.sectors)} قطاعاً</b>"]
-        if ranked:
-            L.append("🔥 " + " · ".join(f"{short(x)} {x['heat']:+.1f}" for x in ranked[:4]))
-            cold = [x for x in ranked[::-1] if x["heat"] < 0 and x not in ranked[:4]][:2]
-            if cold:
-                L.append("🧊 " + " · ".join(f"{short(x)} {x['heat']:+.1f}" for x in cold))
-        if self.chainflow:
-            L.append("⛓ " + " · ".join(f"{e(t['label'])} {t['score']:.0f}" for t in sorted(self.chainflow.values(), key=lambda x: -x["score"])[:3]))
-        L += ["", "🧠 <b>الرأي</b>"] + self._opinion()
-        L += ["", "📈 <b>الصفقات</b>"]
-        ideas = sorted(self.ideas, key=lambda i: (-{"A": 2, "B": 1, "W": 0}[i["tier"]], -i["score"]))[:3]
-        if ideas:
-            for k, idea in enumerate(ideas):
-                L += self._idea_lines(k, idea)
-        else:
-            near = self.summary.get("near_miss", [])[:3]
-            L.append("لا فرص الآن" + (" — الأقرب: " + " · ".join(f"{e(sym)} {sc:.0f}" for sc, sym, _ in near) if near else ""))
+            heads.append(f"{e(str(d0['chain']))} (دولار جديد {(d0.get('of_global') if d0.get('of_global') is not None else d0['share']) * 100:.0f}%)")
+        for r in secs[:1]:
+            if r["status"] in ("INFLOW", "NEW_IN") or r["score"] >= float(self.cfg.get("report.min_rank_score")):
+                heads.append(f"{e(r['label'])}")
+        L.append("💧 <b>السيولة تتجه إلى:</b> " + (" · ".join(heads) if heads else "لا اتجاه واضح بعد"))
+        if n_scans < 3:
+            L.append(f"<i>⏳ جارٍ جمع التاريخ ({n_scans} فحوصات): الترتيب يكتمل خلال ساعة</i>")
+        top = int(self.cfg.get("report.top_sectors"))
+        L += ["", f"🏆 <b>القطاعات (الأقرب للصعود)</b>  <i>فُحص {len(stats)}/{len(self.cfg.sectors)}</i>"]
+        for k, r in enumerate(secs[:top]):
+            t = r["t"]
+            extra = ""
+            if r["status"] == "INFLOW":
+                extra = f" داخلة منذ {t['up']} فحوصات"
+            elif r["status"] == "NEW_IN":
+                extra = " دخول جديد"
+            elif r["fc"] >= 0.25:
+                extra = " متوقع بنمط تاريخي"
+            L.append(f"{NUM[k]} {STATUS_ICON[r['status']]} <b>{e(r['label'])}</b>{extra}  <i>{r['heat']:+.1f}%</i>")
+        out = [r for r in secs if r["status"] in ("OUTFLOW", "NEW_OUT")][:3]
+        if out:
+            L.append("🔻 <b>تخرج منها:</b> " + " · ".join(f"{e(r['label'])} ({r['t']['down']})" for r in out))
+        if chs:
+            L += ["", "⛓ <b>الشبكات</b>"]
+            for k, r in enumerate(chs[: int(self.cfg.get("report.top_chains"))]):
+                d1h = r["t"]["d1h"]
+                L.append(f"{NUM[k]} {STATUS_ICON[r['status']]} <b>{e(r['label'])}</b> {r['level']:.0f}"
+                         + (f" ({d1h:+.0f}/ساعة)" if d1h is not None and abs(d1h) >= 1 else ""))
+            cout = [r for r in chs if r["status"] in ("OUTFLOW", "NEW_OUT")][:2]
+            if cout:
+                L.append("🔻 <b>تخرج منها:</b> " + " · ".join(e(r["label"]) for r in cout))
+        L += self._hl_lines()
+        prev = meta.get("last_rank") or {}
+        cur = {r["key"]: r["status"] for r in secs}
+        chg = []
+        for r in secs:
+            p = prev.get(r["key"])
+            if p and p != r["status"] and r["status"] in ("INFLOW", "NEW_IN", "OUTFLOW", "NEW_OUT"):
+                chg.append(("▲ " if r["status"] in ("INFLOW", "NEW_IN") else "▼ ") + f"{e(r['label'])}: {STATUS_AR[r['status']]}")
+        if chg:
+            L += ["", "🔄 <b>تغيّر منذ آخر تقرير:</b> " + " · ".join(chg[:3])]
+        L += ["", "🧠 <b>رأيي</b>"] + self._opinion()[1:]
+        near = [f"{e(sym)} {sc:.0f}" for sc, sym, _ in self.summary.get("near_miss", [])[:3]]
+        planned = self.summary.get("planned") or []
+        L.append("• " + (f"صفقات هذا الفحص: {len(planned)} (" + " · ".join(f"#{e(x)}" for x in planned) + ") ← التفاصيل في الرسائل التالية" if planned
+                         else "لا صفقات مؤكدة الآن" + (f" · الأقرب: {' · '.join(near)}" if near else "")))
         op = self.state.data["open"]
         if op:
             L += ["", "📂 <b>مفتوحة:</b> " + " · ".join(
                 f"#{e(p['symbol'])} {((p.get('last') or p['entry']) / p['entry'] - 1) * 100:+.1f}%" + (f" ✓T{p['hit']}" if p.get("hit") else "") for p in op[:4])]
-        foot = f"📊 أُغلقت {n}" + (f" · نجاح {wr * 100:.0f}%" + (" (عينة صغيرة)" if n < 10 else "") if wr is not None else "")
-        if self.quant and self.quant.n_labeled:
-            foot += f" · 🧬 {self.quant.n_labeled} ملاحظة تعلّم"
-        L += ["", foot, "<i>⚠️ ليست نصيحة مالية</i>"]
+        if n:
+            L.append(f"📊 أُغلقت {n}" + (f" · نجاح {wr * 100:.0f}%" + (" (عينة صغيرة)" if n < 10 else "") if wr is not None else ""))
+        L.append("<i>⚠️ ليست نصيحة مالية</i>")
         if self._send(safe_join(L, 3900)):
             meta["last_heartbeat"] = now
+            meta["last_rank"] = cur
+            meta["last_glob"] = (self.glob or {}).get("score")
 
     def _report_errors(self, now: float) -> None:
         errs = self.summary["errors"]
@@ -5712,8 +6018,9 @@ REQUIRED_KEYS = {
               "lesson_cap", "total_cap", "apply_adjustments", "auto_thresholds", "calib_min", "wallet_min_n", "report_hours",
               "retention_days", "obs_days"],
     "db": ["path"],
+    "report": ["history_scans", "top_sectors", "top_chains", "min_rank_score", "rank_adj"],
     "unlock": ["days", "block_pct", "warn_pct"],
-    "hl": ["enabled", "top_n", "min_account", "min_pnl", "poll_per_run", "min_position", "min_long", "min_net"],
+    "hl": ["enabled", "top_n", "top_n_lose", "min_loss", "min_account", "min_pnl", "poll_per_run", "min_position", "min_long", "min_net"],
     "chainflow": ["refresh_hours", "max_per_run", "min_sector_score", "min_tvl_growth", "max_groups"],
     "quality": ["klines_top", "ls_top", "min_quality", "warn_manip", "block_manip", "hot_funding", "macro_max"],
     "rotation": ["enabled", "min_source_heat", "min_conf", "window_low", "window_high", "max_alerts_per_run", "cooldown_hours",
@@ -6710,20 +7017,22 @@ def _t_tiers_and_report(tmp):
     assert state.data["open"], s["near_miss"]
     pos = state.data["open"][0]
     assert pos["tier"] == "B" and pos["size"] == 0.5 and len(pos["evidence"]) >= 2, pos
-    alert = [m for m in svc.notifier.sent if "EARLY" in m and "ENTRY" in m]
-    assert alert and "نصف حجم" in alert[0]
-    rep = [m for m in svc.notifier.sent if "RADAR · تقرير الرادار" in m]
+    alert = [m for m in svc.notifier.sent if "EARLY" in m and "الدخول" in m]
+    assert alert and "نصف حجم" in alert[0] and "الأهداف" in alert[0] and "الوقف" in alert[0]
+    rep = [m for m in svc.notifier.sent if "تقرير الرادار" in m]
     assert rep, "التقرير لم يُرسل"
     r = rep[0]
-    for part in ("RADAR · تقرير الرادار", "فُحص", "الرأي", "الصفقات", "EARLY", "🎯", "🛑", "💡", "مفتوحة"):
+    for part in ("تقرير الرادار", "القطاعات", "رأيي", "🧠", "💧"):
         assert part in r, part
-    assert r.index("فُحص") < r.index("الرأي") < r.index("الصفقات") and len(r) < 2200, len(r)
+    assert r.index("القطاعات") < r.index("رأيي") and len(r) < 2600, len(r)
+    sent = svc.notifier.sent
+    assert sent.index(r) < sent.index(alert[0]), "التقرير يجب أن يسبق رسائل الصفقات"
     eng.cfg.settings["run"].update(min_score=99, flex_score=95)  # لا أدلة كافية ولا درجة: لا فتح
     eng2, svc2, st2, _ = _st_engine(tmp + "_n", macro=_FakeMacro(True), proto=proto)
     eng2.cfg.settings["run"].update(min_score=99, flex_score=95, heartbeat_hours=3)
     eng2.run()
     assert not st2.data["open"]
-    assert [m for m in svc2.notifier.sent if "RADAR · تقرير الرادار" in m]
+    assert [m for m in svc2.notifier.sent if "تقرير الرادار" in m]
 
 
 def _t_dry_run_isolated(tmp):
@@ -6812,11 +7121,11 @@ def _t_mint_and_digest(tmp):
     eng, svc, state, _ = _st_engine(tmp, macro=_FakeMacro(True))
     eng.cfg.settings["run"]["heartbeat_hours"] = 6
     eng.run()
-    d = [m for m in svc.notifier.sent if "RADAR · تقرير الرادار" in m]
-    assert d and "الرأي" in d[0] and len(d[0]) < 2200, svc.notifier.sent[:2]
+    d = [m for m in svc.notifier.sent if "تقرير الرادار" in m]
+    assert d and "رأيي" in d[0] and len(d[0]) < 2600, svc.notifier.sent[:2]
     eng2 = Engine(eng.cfg, state, svc, now_fn=lambda: NOW0 + 600)
     eng2.run()
-    assert sum("RADAR · تقرير الرادار" in m for m in svc.notifier.sent) == 1, "التقرير تكرر قبل 6 ساعات"
+    assert sum("تقرير الرادار" in m for m in svc.notifier.sent) == 1, "التقرير تكرر قبل 6 ساعات"
 
 
 def _t_telegram_fallback():
@@ -6938,15 +7247,20 @@ def _t_postmortem():
 
 
 def _t_report_concise(tmp):
-    eng, svc, state, _ = _st_engine(tmp, macro=_FakeMacro(False))
-    eng.cfg.settings["run"].update(heartbeat_hours=3, message_style="compact")
+    eng, svc, state, holder = _st_engine(tmp, macro=_FakeMacro(False))
+    eng.cfg.settings["run"].update(heartbeat_hours=0.1, message_style="simple", min_score=30)
     eng.run()
-    r = [m for m in svc.notifier.sent if "RADAR · تقرير الرادار" in m]
-    assert r and len(r[0]) < 1900 and r[0].count("\n") <= 30, (len(r[0]) if r else None)
+    r = [m for m in svc.notifier.sent if "تقرير الرادار" in m]
+    assert r and len(r[0]) < 2600 and r[0].count("\n") <= 40, (len(r[0]) if r else None)
     t = r[0]
-    for part in ("فُحص", "🔥", "🧠", "💧", "📈", "📂", "مفتوحة:", "#LAG", "ليست نصيحة مالية"):
+    for part in ("القطاعات", "💧", "🧠", "رأيي", "ليست نصيحة مالية"):
         assert part in t, part
     assert t.count("<b>") == t.count("</b>")
+    assert state.data["open"], "لم تُفتح صفقة"
+    holder["t"] += 600
+    Engine(eng.cfg, state, svc, now_fn=lambda: holder["t"]).run()
+    second = [m for m in svc.notifier.sent if "تقرير الرادار" in m][-1]
+    assert "📂" in second and "مفتوحة:" in second and "#LAG" in second, second   # الصفقة المفتوحة تظهر في التقرير التالي
 
 
 def _t_sql_guard():
@@ -7292,6 +7606,116 @@ def _t_quiet_skip_and_null_edge():
     assert abs(float(np.mean(R))) < 0.3, (len(R), float(np.mean(R)))
 
 
+def _t_trends_rank():
+    db = RadarDB(":memory:")
+    now = NOW0
+    for i in range(8):
+        ts = now - (8 - i) * 600
+        for sec, heat in (("a", 1.0 + 0.8 * i), ("b", 6.0 - 0.8 * i), ("c", 2.0)):
+            db.x("INSERT INTO sector_scans VALUES(1,?,?,?,?,?,?,?,?,?,?)", (ts, sec, heat, 0.6, "running", 1.0, 10, heat, None, None))
+        db.x("INSERT INTO chain_scans VALUES(1,?,?,?,?)", (ts, "solana", 40.0 + 3 * i, ""))
+        db.x("INSERT INTO chain_scans VALUES(1,?,?,?,?)", (ts, "base", 60.0 - 3 * i, ""))
+    db.commit()
+    tr = Trends(db, _st_cfg())
+    tr.load(now)
+    base = {"breadth": 0.6, "att_ratio": 1.0, "n": 10, "median_24h": 0.0}
+    stats = {"a": dict(base, label="A · x", heat=7.0, stage="broadening"), "b": dict(base, label="B · x", heat=-0.2, stage="cooling"),
+             "c": dict(base, label="C · x", heat=2.0, stage="quiet")}
+    rows = rank_sectors(stats, tr, {}, now)
+    by = {r["key"]: r for r in rows}
+    assert rows[0]["key"] == "a" and by["a"]["status"] == "INFLOW" and by["a"]["t"]["up"] >= 3 and rows[-1]["key"] == "b", [(r["key"], r["status"], round(r["score"])) for r in rows]
+    assert by["b"]["status"] == "OUTFLOW" and by["b"]["t"]["down"] >= 3 and by["c"]["status"] == "FLAT"
+    ch = rank_chains({"solana": {"score": 64.0, "label": "Solana"}, "base": {"score": 36.0, "label": "Base"}}, tr,
+                     [{"chain": "Solana", "share": 0.5, "of_global": None}], now)
+    assert ch[0]["key"] == "solana" and ch[0]["status"] == "INFLOW" and ch[1]["status"] == "OUTFLOW"
+    assert flow_status({"n": 2, "d1": 5.0, "d1h": 5.0, "up": 2, "down": 0}, 1.0) == "NEW_DATA"
+    assert flow_status({"n": 6, "d1": 1.5, "d1h": 1.5, "up": 1, "down": 0}, 1.0) == "NEW_IN"
+    assert flow_status({"n": 6, "d1": -1.5, "d1h": -1.5, "up": 0, "down": 1}, 1.0) == "NEW_OUT"
+    assert flow_index(5.0, 2.0, 0.7) > flow_index(5.0, 1.0, 0.7) > flow_index(5.0, None, 0.4)
+    assert Trends(RadarDB(":memory:"), _st_cfg()).sector("zz", 1.0, now)["n"] == 1   # بلا تاريخ: لا انهيار
+
+
+def _t_simple_message():
+    coin = Coin("x", "XYZ", "Xyz Token", 1.0, 5e7, 3e6, 0.5, -1.0, 3.0, live=True)
+    cand = Candidate(coin=coin, kinds={"whale"}, sectors=["AI"], reasons=[(0, "🐋 تجميع حيتان $300K"), (3, "🔥 القطاع ساخن +5%"), (6, "ضغط شراء")])
+    plan = {"targets": [{"k": 1, "price": 1.05, "pct": 5.0}, {"k": 2, "price": 1.1, "pct": 10.0}, {"k": 3, "price": 1.2, "pct": 20.0}],
+            "stop": 0.95, "stop_pct": 5.0, "stop_basis": "x", "rr": [1.0, 2.0, 4.0], "walls_up": [], "walls_dn": [], "entry": (0.99, 1.003),
+            "entry_note": None, "flow_usd": 0.0, "has_book": False}
+    m = format_signal_simple(cand, 60.0, plan, "UTC", {"tier": "B", "risk": 0.5})
+    for part in ("شراء #XYZ", "EARLY", "الدخول", "الأهداف", "T1", "T3", "الوقف", "نصف حجم", "ليست نصيحة مالية"):
+        assert part in m, part
+    assert m.count("\n") <= 13 and len(m) < 900 and "السبب" in m and m.count("<b>") == m.count("</b>") and "ENTRY" not in m
+    a = format_signal_simple(cand, 70.0, plan, "UTC", {"tier": "A"})
+    assert "STRONG" in a and "نصف حجم" not in a
+
+
+def _t_report_before_alerts(tmp):
+    proto = {"map": {}, "rows": [{"sym": "LAG", "cat": "Lending", "chains": ["Solana"], "tvl": 5e7, "d1": 1.0, "d7": 30.0},
+                                 {"sym": "R3", "cat": "Lending", "chains": ["Solana"], "tvl": 4e7, "d1": 1.0, "d7": 24.0}]}
+    eng, svc, state, holder = _st_engine(tmp, macro=_FakeMacro(True), proto=proto)
+    eng.cfg.settings["run"].update(heartbeat_hours=0.1, message_style="simple")
+    eng.run()
+    sent = svc.notifier.sent
+    rep = next(i for i, m in enumerate(sent) if "تقرير الرادار" in m)
+    trade = next(i for i, m in enumerate(sent) if "شراء #LAG" in m)
+    assert rep < trade, "التقرير أولاً ثم رسالة كل صفقة"
+    assert "صفقات هذا الفحص: 1 (#LAG)" in sent[rep], sent[rep]        # التقرير يعرف صفقات الفحص نفسه
+    assert state.data["open"] and state.data["open"][0]["symbol"] == "LAG"
+    assert "جارٍ جمع التاريخ" in sent[rep]          # أول فحص: لا تاريخ بعد
+    assert state.data["meta"]["last_rank"] and svc.db.counts()["sector_scans"] >= 5
+    for k in range(1, 5):                            # فحوص لاحقة تبني التاريخ ويظهر الترتيب بالحالات
+        holder["t"] += 600
+        Engine(eng.cfg, state, svc, now_fn=lambda: holder["t"]).run()
+    last = [m for m in sent if "تقرير الرادار" in m][-1]
+    assert len([m for m in sent if "تقرير الرادار" in m]) == 5
+    assert "جارٍ جمع التاريخ" not in last and "🏆" in last and "⛓" in last and "🧠" in last and len(last) < 2600, last
+
+
+def _t_hl_rank_and_gate():
+    win = ["0x" + f"{i:02x}" * 20 for i in range(1, 5)]
+    lose = ["0x" + f"{i:02x}" * 20 for i in range(17, 20)]
+    row = lambda a, pnl: {"ethAddress": a, "accountValue": "5000000", "windowPerformances": [["month", {"pnl": str(pnl)}]]}  # noqa: E731
+    lb = {"leaderboardRows": [row(a, 900000 - i) for i, a in enumerate(win)] + [row(a, -900000 - i) for i, a in enumerate(lose)]
+          + [row("0x" + "fe" * 20, 100.0)]}
+    mk = lambda coin, usd: {"position": {"coin": coin, "szi": "1" if usd > 0 else "-1", "positionValue": str(abs(usd))}}  # noqa: E731
+
+    def pos(addr):
+        if addr in win:
+            ps = [mk("ARB", 800000.0)] + ([mk("DOGE", -700000.0)] if addr != win[3] else [])
+        else:
+            ps = [mk("DOGE", 900000.0)]
+        return {"assetPositions": ps}
+    cfg, sd = _st_cfg(), {}
+    hl = HLWhales(_RawHttp({"lb": lb, "pos": pos}), cfg, sd)
+    hl.refresh(NOW0)
+    assert len(sd["hl"]["lb"]) == 4 and len(sd["hl"]["lbl"]) == 3
+    rk, agg = hl.ranking(NOW0)
+    assert rk["long"][0][0] == "ARB" and agg["ARB"]["w_longs"] == 4 and rk["short"][0][0] == "DOGE" and rk["losers_long"][0][0] == "DOGE"
+    assert rk["fresh"] and agg["ARB"]["opens"] == 4
+    sg = hl.signal("DOGE", NOW0)
+    assert sg["shorts"] == 3 and sg["l_longs"] == 3 and sg["net"] < 0 < sg["l_net"]
+    eng, svc, state, _ = _st_engine(tempfile.mkdtemp())
+    eng.hl, eng.now_fn = hl, lambda: NOW0
+    text = "\n".join(eng._hl_lines())
+    for part in ("حيتان Hyperliquid", "▲ Long: ARB 4", "▼ Short: DOGE 3", "الخاسرون يميلون Long: DOGE", "فتحوا حديثاً"):
+        assert part in text, (part, text)
+    arb = Coin("arb", "ARB", "Arbitrum", 1.0, 5e8, 1e7, 0.3, 1.0, 2.0, live=True)
+    pumped = Coin("arb2", "ARB", "Pumped", 1.0, 1e8, 1e7, 0.3, 40.0, 2.0)
+    cands = eng._hl_candidates({"l2": [arb]}, {})
+    assert len(cands) == 1 and cands[0].coin.id == "arb" and cands[0].meta["hl_driven"] and "hl" in cands[0].kinds
+    assert eng._hl_candidates({"x": [pumped]}, {}) == []                 # انفجرت فعلاً: لا دخول
+    c = cands[0]
+    assert eng._hl_gate(c, ["حيتان"]) and eng._hl_gate(c, ["حيتان", "حجم مرتفع"]) is None   # لا صفقة بلا سيولة داخلة
+    d = Candidate(coin=Coin("doge", "DOGE", "Doge", 1.0, 5e8, 1e7, 0.3, 1.0, 2.0))
+    adj: list = []
+    eng._hl_signal(d, adj, NOW0)
+    assert d.meta["hl_avoid"] and eng._hl_gate(d, ["حجم مرتفع"]) and any("Short" in a[0] for a in adj) and any("الخاسرون" in a[0] for a in adj)
+    eng.stats, eng.glob, eng.chainflow = {}, {}, {}
+    eng._db_snapshot(NOW0, [])
+    rows = svc.db.q("SELECT coin, w_longs, w_shorts, l_longs FROM hl_snapshots ORDER BY coin")
+    assert {r["coin"] for r in rows} >= {"ARB", "DOGE"} and next(r for r in rows if r["coin"] == "DOGE")["l_longs"] == 3
+
+
 def run_offline_selftest(verbose: bool = True) -> tuple:
     import tempfile
     tmp = tempfile.mkdtemp()
@@ -7332,6 +7756,10 @@ def run_offline_selftest(verbose: bool = True) -> tuple:
               ("اكتشاف المحافظ الذكية على أي شبكة (RPC)", _t_discovery_any_chain, False),
               ("سجلات التوكن عبر RPC", _t_rpc_token_window, False),
               ("تخطي السوق الهادئ + اختبار الصفر على بيانات عشوائية", _t_quiet_skip_and_null_edge, False),
+              ("اتجاه القطاعات والشبكات بين الفحوص + الترتيب", _t_trends_rank, False),
+              ("رسالة الصفقة البسيطة", _t_simple_message, False),
+              ("التقرير أولاً ثم الصفقات + بناء التاريخ", _t_report_before_alerts, True),
+              ("Hyperliquid: رابحون/خاسرون، ترتيب العملات، ربطها بالسيولة والتجنّب", _t_hl_rank_and_gate, False),
               ("توقع الانتقال داخل الخط الكامل بلا تكرار", _t_rotation_pipeline, True), ("التحصين الأمني (أسرار، HTML، XML)", _t_hardening, False)]
     passed, failed = 0, []
     for name, fn, needs_tmp in checks:
@@ -7970,7 +8398,7 @@ def cmd_doctor(args) -> int:
             with open(path, "a", encoding="utf-8") as f:
                 f.write("### 🩺 تقرير الفحص الشامل\n\n| الحالة | البند | التفاصيل |\n|---|---|---|\n")
                 for status, name, detail in rows:
-                    f.write(f"| {'✅' if status == 'ok' else ('⚠️' if status == 'warn' else '❌')} | {name} | {detail[:200].replace('|', '/')} |\n")
+                    f.write(f"| {({'ok': '✅', 'warn': '⚠️', 'info': 'ℹ️'}).get(status, '❌')} | {name} | {detail[:200].replace('|', '/')} |\n")
         except OSError:
             pass
     return 0 if ok_all else 1
